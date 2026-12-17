@@ -1,30 +1,31 @@
-import os, json, time, threading, requests
+import os, json, time, threading
+
+import requests
 from flask import Flask, request, jsonify, Response
 
-# ==================== НАСТРОЙКИ ====================
-BOT_TOKEN        = os.environ.get("BOT_TOKEN", "")
-REPLICATE_TOKEN  = os.environ.get("REPLICATE_TOKEN", "")
+# ==================== КЛЮЧИ И НАСТРОЙКИ ====================
+BOT_TOKEN        = "ВСТАВЬ_ТОКЕН_БОТА_ОТ_BOTFATHER"
+REPLICATE_TOKEN  = "ВСТАВЬ_НОВЫЙ_r8_КЛЮЧ"
 CRYPTOBOT_TOKEN  = os.environ.get("CRYPTOBOT_TOKEN", "")
 CRYPTOBOT_SECRET = os.environ.get("CRYPTOBOT_SECRET", "")
-PUBLIC_URL       = os.environ.get("PUBLIC_URL", "").rstrip("/")
-TON_WALLET       = os.environ.get("TON_WALLET", "")
+PUBLIC_URL       = "https://paygenbot1-production.up.railway.app"
 PORT             = int(os.environ.get("PORT", "8080"))
 ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").split(",") if x.strip()]
 
-MODEL_VERSION    = os.environ.get("H3_VERSION", "26f3b98bb0dcc6f9b0cfaaf191c270ef0a84bfc8d1df3d45b1893d34a4fb86ef")
-LORA             = os.environ.get("H3_LORA", "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors")
-LORA_SCALE       = float(os.environ.get("H3_LORA_SCALE", "1.0"))
-STEPS            = int(os.environ.get("H3_STEPS", "20"))
+MODEL_VERSION    = "26f3b98bb0dcc6f9b0cfaaf191c270ef0a84bfc8d1df3d45b1893d34a4fb86ef"
+LORA             = "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
+LORA_SCALE       = 1.0
+STEPS            = 20
 
-FREE_GENS        = int(os.environ.get("FREE_GENS", "3"))
-PACK_GENS        = int(os.environ.get("PACK_GENS", "100"))
-PACK_USD         = float(os.environ.get("PACK_USD", "1.0"))
+FREE_GENS        = 3
+PACK_GENS        = 100
+PACK_USD         = 1.0
 
-TG_API   = f"https://api.telegram.org/bot{BOT_TOKEN}"
-R8_API   = "https://api.replicate.com/v1"
-CB_API   = "https://pay.crypt.bot/api"
-DB_PATH  = os.environ.get("DB_PATH", "/data/db.json")
-_lock    = threading.Lock()
+TG_API = "https://api.telegram.org/bot" + BOT_TOKEN
+R8_API = "https://api.replicate.com/v1"
+CB_API = "https://pay.crypt.bot/api"
+DB_PATH = os.environ.get("DB_PATH", "/data/db.json")
+_lock = threading.Lock()
 
 # ==================== БАЗА ====================
 def _db_load():
@@ -34,11 +35,11 @@ def _db_load():
     except Exception:
         return {"users": {}, "invoices": {}}
 
-def _db_save(db):
+def _db_save(d):
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     tmp = DB_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False)
+        json.dump(d, f, ensure_ascii=False)
     os.replace(tmp, DB_PATH)
 
 def db():
@@ -67,7 +68,6 @@ def add_gens(uid, n):
         return u
 
 def take_gen(uid):
-    """Списывает генерацию. У админов — не списывает никогда."""
     if is_admin(uid):
         return True
     uid = str(uid)
@@ -95,27 +95,28 @@ def refund_gen(uid):
 # ==================== TELEGRAM ====================
 def tg(method, **data):
     try:
-        r = requests.post(f"{TG_API}/{method}", json=data, timeout=40)
-        return r.json()
+        return requests.post(TG_API + "/" + method, json=data, timeout=40).json()
     except Exception as e:
         print("TG ERR", method, e)
         return {}
 
 def tg_send(chat_id, text, kb=None):
-    p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": True}
     if kb:
         p["reply_markup"] = kb
     return tg("sendMessage", **p)
 
 def webapp_kb(uid):
     return {"inline_keyboard": [[
-        {"text": "🎬 Открыть студию", "web_app": {"url": f"{PUBLIC_URL}/?uid={uid}"}},
+        {"text": "🎬 Открыть студию", "web_app": {"url": PUBLIC_URL + "/?uid=" + str(uid)}},
         {"text": "💳 Пополнить · 100 генераций", "callback_data": "buy"}
     ]]}
 
 # ==================== REPLICATE ====================
 def r8_headers():
-    return {"Authorization": f"Bearer {REPLICATE_TOKEN}", "Content-Type": "application/json"}
+    return {"Authorization": "Bearer " + REPLICATE_TOKEN,
+            "Content-Type": "application/json"}
 
 def snap_frames(n):
     n = max(120, min(345, int(n or 124)))
@@ -144,10 +145,10 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         inp["seed"] = int(seed)
     if image:
         inp["image"] = image
-    r = requests.post(f"{R8_API}/predictions", headers=r8_headers(),
+    r = requests.post(R8_API + "/predictions", headers=r8_headers(),
                       json={"version": MODEL_VERSION, "input": inp}, timeout=60)
     if r.status_code >= 400:
-        raise RuntimeError(f"replicate {r.status_code}: {r.text[:300]}")
+        raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
     pred = r.json()
     pid = pred["id"]
     t0 = time.time()
@@ -155,7 +156,7 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         if time.time() - t0 > 900:
             raise RuntimeError("timeout")
         time.sleep(2)
-        pred = requests.get(f"{R8_API}/predictions/{pid}", headers=r8_headers(), timeout=40).json()
+        pred = requests.get(R8_API + "/predictions/" + pid, headers=r8_headers(), timeout=40).json()
     if pred.get("status") != "succeeded":
         raise RuntimeError(pred.get("error") or "generation failed")
     out = pred.get("output")
@@ -170,19 +171,19 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
 # ==================== CRYPTOBOT ====================
 def cb(method, **data):
     try:
-        r = requests.post(f"{CB_API}/{method}", headers={"Crypto-Pay-API-Token": CRYPTOBOT_TOKEN},
-                          json=data, timeout=30)
-        return r.json()
+        return requests.post(CB_API + "/" + method,
+                             headers={"Crypto-Pay-API-Token": CRYPTOBOT_TOKEN},
+                             json=data, timeout=30).json()
     except Exception as e:
         print("CB ERR", method, e)
         return {}
 
 def make_invoice(uid):
     res = cb("createInvoice", asset="USDT", amount=str(PACK_USD),
-             description=f"{PACK_GENS} генераций видео (MiniMax H3)",
+             description=str(PACK_GENS) + " генераций видео (MiniMax H3)",
              payload=json.dumps({"uid": str(uid), "ts": int(time.time())}),
              paid_btn_name="openBot",
-             paid_btn_url=f"https://t.me/{(tg('getMe').get('result') or {}).get('username', 'paygen1bot')}",
+             paid_btn_url="https://t.me/" + ((tg("getMe").get("result") or {}).get("username") or "paygen1bot"),
              allow_comments=False, allow_anonymous=False, expires_in=3600)
     if not (res or {}).get("ok"):
         raise RuntimeError((res or {}).get("error", "cryptobot error"))
@@ -213,7 +214,7 @@ def invoice_check(invoice_id):
     items = ((res or {}).get("result") or {}).get("items") or []
     return bool(items and items[0].get("status") == "paid")
 
-# ==================== ОБРАБОТКА АПДЕЙТОВ ====================
+# ==================== АПДЕЙТЫ ====================
 def handle_update(upd):
     cbq = upd.get("callback_query")
     msg = upd.get("message")
@@ -231,18 +232,16 @@ def handle_update(upd):
     if text.startswith("/start"):
         u = user(uid)
         tag = " · <b>ADMIN</b>" if is_admin(uid) else ""
-        bal = "∞ (админ)" if is_admin(uid) else f"<b>{u['gens']}</b>"
-        tg_send(uid,
-                f"<b>PayGenBot1</b>{tag}\nMiniMax H3 + NSFW LoRA\n\n"
-                f"Баланс: {bal}\n\n"
-                "Жми «Открыть студию», впиши промпт — получишь видео со звуком.",
+        bal = "∞ (админ)" if is_admin(uid) else "<b>" + str(u["gens"]) + "</b>"
+        tg_send(uid, "<b>PayGenBot1</b>" + tag + "\nMiniMax H3 + NSFW LoRA\n\nБаланс: " + bal
+                + "\n\nЖми «Открыть студию», впиши промпт — получишь видео со звуком.",
                 webapp_kb(uid))
         return
 
     if text.startswith("/balance"):
         u = user(uid)
-        bal = "∞ (админ)" if is_admin(uid) else f"<b>{u['gens']}</b>"
-        tg_send(uid, f"Баланс: {bal}", webapp_kb(uid))
+        bal = "∞ (админ)" if is_admin(uid) else "<b>" + str(u["gens"]) + "</b>"
+        tg_send(uid, "Баланс: " + bal, webapp_kb(uid))
         return
 
     if text.startswith("/buy"):
@@ -257,24 +256,26 @@ def handle_update(upd):
         if not is_admin(uid):
             tg_send(uid, "Ты не админ.")
             return
-        parts = text.split()
-        if len(parts) >= 2 and parts[1] == "add" and len(parts) >= 3:
-            arg = parts[2]
-            target, n = (arg.split(":") + ["100"])[:2] if ":" in arg else (arg, "100")
+        p = text.split()
+        if len(p) >= 3 and p[1] == "add":
+            arg = p[2]
+            if ":" in arg:
+                target, n = arg.split(":")[0], arg.split(":")[1]
+            else:
+                target, n = arg, "100"
             try:
                 u2 = add_gens(target, int(n))
-                tg_send(uid, f"Зачислено {n} генераций для {target}. Баланс: {u2['gens']}")
+                tg_send(uid, "Зачислено " + n + " генераций для " + target + ". Баланс: " + str(u2["gens"]))
             except Exception as e:
-                tg_send(uid, f"Ошибка: {e}")
-        elif len(parts) >= 2 and parts[1] == "stats":
+                tg_send(uid, "Ошибка: " + str(e))
+        elif len(p) >= 2 and p[1] == "stats":
             d = db()
             us = d["users"]
-            tg_send(uid, f"Юзеров: {len(us)}\nОплачено генераций: {sum(x.get('paid', 0) for x in us.values())}\n"
-                         f"Потрачено генераций: {sum(x.get('spent', 0) for x in us.values())}")
-        elif len(parts) >= 2 and parts[1] == "admins":
-            tg_send(uid, "Админы:\n" + "\n".join(ADMINS))
+            tg_send(uid, "Юзеров: " + str(len(us))
+                    + "\nОплачено: " + str(sum(x.get("paid", 0) for x in us.values()))
+                    + "\nПотрачено: " + str(sum(x.get("spent", 0) for x in us.values())))
         else:
-            tg_send(uid, "Команды:\n/admin add &lt;uid&gt;:&lt;кол-во&gt;\n/admin stats\n/admin admins")
+            tg_send(uid, "Команды:\n/admin add &lt;uid&gt;:&lt;кол-во&gt;\n/admin stats")
         return
 
     tg_send(uid, "Открой студию кнопкой ниже и впиши промпт там.", webapp_kb(uid))
@@ -283,18 +284,18 @@ def send_buy(uid):
     try:
         inv = make_invoice(uid)
         url = inv.get("bot_invoice_url") or inv.get("pay_url") or inv.get("mini_app_invoice_url")
-        kb = {"inline_keyboard": [[{"text": f"Оплатить {PACK_USD} USDT", "url": url}],
+        kb = {"inline_keyboard": [[{"text": "Оплатить " + str(PACK_USD) + " USDT", "url": url}],
                                   [{"text": "Проверить оплату", "callback_data": "check"}]]}
-        tg_send(uid, f"Пакет: <b>{PACK_GENS}</b> генераций за <b>{PACK_USD}</b> USDT (CryptoBot).\n"
-                     "После оплаты жми «Проверить оплату».", kb)
+        tg_send(uid, "Пакет: <b>" + str(PACK_GENS) + "</b> генераций за <b>"
+                + str(PACK_USD) + "</b> USDT (CryptoBot).\nПосле оплаты жми «Проверить оплату».", kb)
     except Exception as e:
-        tg_send(uid, f"Ошибка оплаты: {e}")
+        tg_send(uid, "Ошибка оплаты: " + str(e))
 
 def poll_loop():
     offset = 0
     while True:
         try:
-            r = requests.get(f"{TG_API}/getUpdates",
+            r = requests.get(TG_API + "/getUpdates",
                              params={"offset": offset, "timeout": 30}, timeout=45).json()
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
@@ -306,10 +307,10 @@ def poll_loop():
             print("POLL ERR", e)
             time.sleep(3)
 
-# ==================== ВЕБ-СТУДИЯ ====================
+# ==================== СТУДИЯ ====================
 app = Flask(__name__)
 
-INDEX_HTML = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+INDEX_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>PayGenBot1 · Студия</title>
 <style>
@@ -347,14 +348,13 @@ nav button.pay{background:linear-gradient(135deg,var(--acc),var(--acc2));border:
   <div class="tiles" id="tiles"></div>
   <div class="card">
     <label>Промпт — опиши сцену подробно</label>
-    <textarea id="prompt" placeholder="Например: девушка у окна в утреннем свете, медленный наезд камеры, 4k, кинематографично"></textarea>
+    <textarea id="prompt" placeholder="девушка у окна в утреннем свете, медленный наезд камеры, 4k"></textarea>
     <div class="row">
       <div><label>Кадров (120–345)</label><input id="frames" type="number" value="124" min="120" max="345"></div>
       <div><label>Разрешение</label><select id="res">
         <option value="960x544">960×544 · 16:9</option>
         <option value="544x960">544×960 · 9:16</option>
         <option value="768x768">768×768 · 1:1</option>
-        <option value="1280x720">1280×720 · HD</option>
       </select></div>
     </div>
     <div class="row">
@@ -371,69 +371,72 @@ nav button.pay{background:linear-gradient(135deg,var(--acc),var(--acc2));border:
 <nav>
   <button onclick="document.getElementById('prompt').focus()">✍️ Промпт</button>
   <button onclick="load()">🔄 Баланс</button>
-  <button class="pay" id="buy">💳 Пополнить · 100 генераций</button>
+  <button class="pay" id="buy">💳 Пополнить · 100</button>
 </nav>
 <script>
-const uid = new URLSearchParams(location.search).get('uid') || '0';
-const TILES = [
-  {id:'video', ic:'🎬', t:'Видео', s:'H3 + NSFW LoRA', p:'кинематографичная сцена, детальная, 4k, плавное движение камеры'},
-  {id:'undress', ic:'👗', t:'Раздеть', s:'из фото — в видео', p:'постепенно снимает одежду, мягкий свет, реалистичная кожа'},
-  {id:'shorts', ic:'🔥', t:'Горячие шортс', s:'9:16 вертикально', p:'вертикальное видео 9:16, крупный план, живая мимика, естественный свет'},
-  {id:'face', ic:'🙂', t:'Замена лица', s:'первый кадр', p:'тот же человек, точное сходство лица, лёгкая улыбка, движение головы'},
-  {id:'pose', ic:'🤸', t:'Поза', s:'ракурс и пластика', p:'поворачивается, меняет позу, тёплый контровой свет, плавный ход'},
-  {id:'costume', ic:'🎭', t:'Костюм', s:'смена образа', p:'в новом костюме, ткань движется, студийный свет, детализация'},
-  {id:'prompt', ic:'⌨️', t:'Свой промпт', s:'без шаблона', p:''}
+var uid = new URLSearchParams(location.search).get('uid') || '0';
+var TILES = [
+  {ic:'🎬', t:'Видео', s:'H3 + NSFW LoRA', p:'кинематографичная сцена, детальная, 4k, плавное движение камеры'},
+  {ic:'👗', t:'Раздеть', s:'из фото — в видео', p:'постепенно снимает одежду, мягкий свет, реалистичная кожа'},
+  {ic:'🔥', t:'Горячие шортс', s:'9:16 вертикально', p:'вертикальное видео 9:16, крупный план, живая мимика, естественный свет'},
+  {ic:'🙂', t:'Замена лица', s:'первый кадр', p:'тот же человек, точное сходство лица, лёгкая улыбка, движение головы'},
+  {ic:'🤸', t:'Поза', s:'ракурс и пластика', p:'поворачивается, меняет позу, тёплый контровой свет'},
+  {ic:'🎭', t:'Костюм', s:'смена образа', p:'в новом костюме, ткань движется, студийный свет'},
+  {ic:'⌨️', t:'Свой промпт', s:'без шаблона', p:''}
 ];
-const tilesEl = document.getElementById('tiles');
-TILES.forEach(x=>{const b=document.createElement('button');b.className='tile';
- b.innerHTML=`<div class="ic">${x.ic}</div><div class="t">${x.t}</div><div class="s">${x.s}</div>`;
- b.onclick=()=>{document.querySelectorAll('.tile').forEach(e=>e.classList.remove('on'));b.classList.add('on');
-  const ta=document.getElementById('prompt'); if(x.p) ta.value=x.p; ta.focus();
-  if(x.id==='shorts') document.getElementById('res').value='544x960';
-  if(x.id==='undress'||x.id==='face') document.getElementById('image').click();};
- tilesEl.appendChild(b);});
-
-async function load(){
-  try{const r=await fetch('/api/balance?uid='+uid);const j=await r.json();
-    document.getElementById('bal').textContent = j.admin ? '∞ · админ' : j.gens+' генераций';}catch(e){}
+var tilesEl = document.getElementById('tiles');
+TILES.forEach(function(x){
+  var b = document.createElement('button');
+  b.className = 'tile';
+  b.innerHTML = '<div class="ic">' + x.ic + '</div><div class="t">' + x.t + '</div><div class="s">' + x.s + '</div>';
+  b.onclick = function(){
+    document.querySelectorAll('.tile').forEach(function(e){ e.classList.remove('on'); });
+    b.classList.add('on');
+    var ta = document.getElementById('prompt');
+    if (x.p) { ta.value = x.p; }
+    ta.focus();
+    if (x.t.indexOf('шортс') >= 0) { document.getElementById('res').value = '544x960'; }
+    if (x.t === 'Раздеть' || x.t === 'Замена лица') { document.getElementById('image').click(); }
+  };
+  tilesEl.appendChild(b);
+});
+function load(){
+  fetch('/api/balance?uid=' + uid).then(function(r){ return r.json(); }).then(function(j){
+    document.getElementById('bal').textContent = j.admin ? '∞ · админ' : j.gens + ' генераций';
+  }).catch(function(){});
 }
-document.getElementById('buy').onclick=async()=>{
-  const r=await fetch('/api/pay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid})});
-  const j=await r.json();
-  if(j.url){ window.open(j.url,'_blank'); document.getElementById('status').textContent='Открой оплату и вернись.'; setTimeout(()=>check(j.invoice_id),4000); }
-  else alert(j.error||'Оплата недоступна');
+document.getElementById('buy').onclick = function(){
+  fetch('/api/pay', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({uid: uid})})
+  .then(function(r){ return r.json(); }).then(function(j){
+    if (j.url) { window.open(j.url, '_blank'); document.getElementById('status').textContent = 'Оплати и вернись.'; }
+    else { document.getElementById('status').textContent = j.error || 'Оплата недоступна'; }
+  });
 };
-async function check(id){
-  const r=await fetch('/api/pay/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid, invoice_id:id})});
-  const j=await r.json();
-  if(j.paid){ load(); document.getElementById('status').textContent='Оплачено, генерации зачислены.'; }
-  else document.getElementById('status').textContent='Ожидаю оплату…';
+function fileToDataURL(f){
+  return new Promise(function(res){ var rd = new FileReader(); rd.onload = function(){ res(rd.result); }; rd.readAsDataURL(f); });
 }
-function fileToDataURL(f){return new Promise(res=>{const rd=new FileReader();rd.onload=()=>res(rd.result);rd.readAsDataURL(f);});}
-document.getElementById('go').onclick=async()=>{
-  const prompt=document.getElementById('prompt').value.trim();
-  if(!prompt){document.getElementById('status').innerHTML='<span class="err">Впиши промпт</span>';return;}
-  const [w,h]=document.getElementById('res').value.split('x').map(Number);
-  let image=null; const f=document.getElementById('image').files[0];
-  if(f) image=await fileToDataURL(f);
-  const btn=document.getElementById('go'), st=document.getElementById('status'), out=document.getElementById('out');
-  btn.disabled=true; st.textContent='Генерирую… 1–3 минуты'; out.innerHTML='';
-  try{
-    const r=await fetch('/api/gen',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({uid, prompt, frames:+document.getElementById('frames').value, w, h,
-        scale:+document.getElementById('scale').value, steps:+document.getElementById('steps').value, image})});
-    const j=await r.json();
-    if(j.url){
-      const ext=(j.url.split('.').pop()||'').split('?')[0].toLowerCase();
-      out.innerHTML=(ext==='png'||ext==='jpg'||ext==='jpeg'||ext==='webp')
-        ? `<img class="out" src="${j.url}"><p class="hint"><a style="color:#8ab4ff" href="${j.url}" target="_blank">Скачать</a></p>`
-        : `<video controls autoplay playsinline src="${j.url}"></video><p class="hint"><a style="color:#8ab4ff" href="${j.url}" target="_blank">Скачать</a></p>`;
-      st.textContent='Готово'; load();
-    } else st.innerHTML='<span class="err">'+(j.error||'Ошибка')+'</span>';
-  }catch(e){ st.innerHTML='<span class="err">'+e+'</span>'; }
-  btn.disabled=false;
+document.getElementById('go').onclick = function(){
+  var prompt = document.getElementById('prompt').value.trim();
+  var st = document.getElementById('status'), out = document.getElementById('out'), btn = document.getElementById('go');
+  if (!prompt) { st.innerHTML = '<span class="err">Впиши промпт</span>'; return; }
+  var wh = document.getElementById('res').value.split('x');
+  var f = document.getElementById('image').files[0];
+  var prep = f ? fileToDataURL(f) : Promise.resolve(null);
+  prep.then(function(image){
+    btn.disabled = true; st.textContent = 'Генерирую… 1–3 минуты'; out.innerHTML = '';
+    return fetch('/api/gen', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({uid: uid, prompt: prompt, frames: +document.getElementById('frames').value,
+        w: +wh[0], h: +wh[1], scale: +document.getElementById('scale').value,
+        steps: +document.getElementById('steps').value, image: image})});
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (j.url) {
+      out.innerHTML = '<video controls autoplay playsinline src="' + j.url + '"></video>'
+        + '<p class="hint"><a style="color:#8ab4ff" href="' + j.url + '" target="_blank">Скачать</a></p>';
+      st.textContent = 'Готово'; load();
+    } else { st.innerHTML = '<span class="err">' + (j.error || 'Ошибка') + '</span>'; }
+    btn.disabled = false;
+  }).catch(function(e){ st.innerHTML = '<span class="err">' + e + '</span>'; btn.disabled = false; });
 };
-if(window.Telegram && window.Telegram.WebApp){ window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); }
 load();
 </script></body></html>"""
 
@@ -445,7 +448,7 @@ def index():
 def api_balance():
     uid = request.args.get("uid", "0")
     u = user(uid)
-    return jsonify({"gens": u["gens"], "paid": u["paid"], "spent": u["spent"], "admin": is_admin(uid)})
+    return jsonify({"gens": u["gens"], "admin": is_admin(uid)})
 
 @app.post("/api/gen")
 def api_gen():
@@ -455,7 +458,7 @@ def api_gen():
     if not prompt:
         return jsonify({"error": "пустой промпт"})
     if not take_gen(uid):
-        return jsonify({"error": "Нет генераций. Нажми «Пополнить · 100 генераций»."})
+        return jsonify({"error": "Нет генераций. Нажми «Пополнить · 100»."})
     try:
         url = run_replicate(prompt, body.get("image"), body.get("frames", 124),
                             body.get("w", 960), body.get("h", 544),
@@ -468,9 +471,8 @@ def api_gen():
 @app.post("/api/pay")
 def api_pay():
     body = request.get_json(silent=True) or {}
-    uid = str(body.get("uid", "0"))
     try:
-        inv = make_invoice(uid)
+        inv = make_invoice(str(body.get("uid", "0")))
         url = inv.get("bot_invoice_url") or inv.get("pay_url") or inv.get("mini_app_invoice_url")
         return jsonify({"url": url, "invoice_id": inv.get("invoice_id")})
     except Exception as e:
@@ -483,27 +485,28 @@ def api_pay_check():
     iid = str(body.get("invoice_id", ""))
     try:
         if invoice_check(iid):
-            got, st = confirm_invoice(iid)
-            return jsonify({"paid": True, "status": st, "gens": user(uid)["gens"]})
+            confirm_invoice(iid)
+            return jsonify({"paid": True, "gens": user(uid)["gens"]})
         return jsonify({"paid": False})
     except Exception as e:
         return jsonify({"paid": False, "error": str(e)})
 
 @app.post("/cryptobot/webhook")
 def cb_webhook():
-    secret = request.headers.get("crypto-pay-api-secret", "")
-    if CRYPTOBOT_SECRET and secret != CRYPTOBOT_SECRET:
+    if CRYPTOBOT_SECRET and request.headers.get("crypto-pay-api-secret", "") != CRYPTOBOT_SECRET:
         return jsonify({"ok": False}), 401
     upd = request.get_json(silent=True) or {}
     if upd.get("update_type") == "invoice_paid":
         iid = (upd.get("payload") or {}).get("invoice_id")
         uid, st = confirm_invoice(iid)
         if uid and st == "ok":
-            tg_send(uid, f"Оплачено ✅ Зачислено <b>{PACK_GENS}</b> генераций.", webapp_kb(uid))
+            tg_send(uid, "Оплачено ✅ Зачислено <b>" + str(PACK_GENS) + "</b> генераций.", webapp_kb(uid))
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
-    print("PayGenBot1 start, port", PORT, "| admins:", ADMINS, flush=True)
+    print("PayGenBot1 start, port " + str(PORT), flush=True)
+    print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "ПУСТО"), flush=True)
+    print("admins: " + str(ADMINS), flush=True)
     try:
         tg("deleteWebhook", drop_pending_updates=False)
     except Exception as e:
