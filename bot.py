@@ -4,8 +4,8 @@ import requests
 from flask import Flask, request, jsonify, Response
 
 # ==================== КЛЮЧИ И НАСТРОЙКИ ====================
-BOT_TOKEN        = "ВСТАВЬ_ТОКЕН_БОТА_ОТ_BOTFATHER"
-REPLICATE_TOKEN  = "ВСТАВЬ_НОВЫЙ_r8_КЛЮЧ"
+BOT_TOKEN        = os.environ.get("BOT_TOKEN", "")
+REPLICATE_TOKEN  = os.environ.get("REPLICATE_TOKEN", "")
 CRYPTOBOT_TOKEN  = os.environ.get("CRYPTOBOT_TOKEN", "")
 CRYPTOBOT_SECRET = os.environ.get("CRYPTOBOT_SECRET", "")
 PUBLIC_URL       = "https://paygenbot1-production.up.railway.app"
@@ -95,7 +95,8 @@ def refund_gen(uid):
 # ==================== TELEGRAM ====================
 def tg(method, **data):
     try:
-        return requests.post(TG_API + "/" + method, json=data, timeout=40).json()
+        url = TG_API + "/" + method
+        return requests.post(url, json=data, timeout=40).json()
     except Exception as e:
         print("TG ERR", method, e)
         return {}
@@ -109,8 +110,8 @@ def tg_send(chat_id, text, kb=None):
 
 def webapp_kb(uid):
     return {"inline_keyboard": [[
-        {"text": "🎬 Открыть студию", "web_app": {"url": PUBLIC_URL + "/?uid=" + str(uid)}},
-        {"text": "💳 Пополнить · 100 генераций", "callback_data": "buy"}
+        {"text": "Открыть студию", "web_app": {"url": PUBLIC_URL + "/?uid=" + str(uid)}},
+        {"text": "Пополнить 100 генераций", "callback_data": "buy"}
     ]]}
 
 # ==================== REPLICATE ====================
@@ -172,7 +173,8 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
 def cb(method, **data):
     try:
         return requests.post(CB_API + "/" + method,
-                             headers={"Crypto-Pay-API-Token": CRYPTOBOT_TOKEN},
+                             headers={"Crypto-Pay-API-Token": CRYPTOBOT_TOKEN,
+                                      "Content-Type": "application/json"},
                              json=data, timeout=30).json()
     except Exception as e:
         print("CB ERR", method, e)
@@ -180,10 +182,8 @@ def cb(method, **data):
 
 def make_invoice(uid):
     res = cb("createInvoice", asset="USDT", amount=str(PACK_USD),
-             description=str(PACK_GENS) + " генераций видео (MiniMax H3)",
+             description=str(PACK_GENS) + " generations (MiniMax H3)",
              payload=json.dumps({"uid": str(uid), "ts": int(time.time())}),
-             paid_btn_name="openBot",
-             paid_btn_url="https://t.me/" + ((tg("getMe").get("result") or {}).get("username") or "paygen1bot"),
              allow_comments=False, allow_anonymous=False, expires_in=3600)
     if not (res or {}).get("ok"):
         raise RuntimeError((res or {}).get("error", "cryptobot error"))
@@ -231,17 +231,16 @@ def handle_update(upd):
 
     if text.startswith("/start"):
         u = user(uid)
-        tag = " · <b>ADMIN</b>" if is_admin(uid) else ""
-        bal = "∞ (админ)" if is_admin(uid) else "<b>" + str(u["gens"]) + "</b>"
-        tg_send(uid, "<b>PayGenBot1</b>" + tag + "\nMiniMax H3 + NSFW LoRA\n\nБаланс: " + bal
-                + "\n\nЖми «Открыть студию», впиши промпт — получишь видео со звуком.",
-                webapp_kb(uid))
+        tag = " [ADMIN]" if is_admin(uid) else ""
+        bal = "INF" if is_admin(uid) else str(u["gens"])
+        tg_send(uid, "PayGenBot1" + tag + "\nMiniMax H3 + NSFW LoRA\n\nBalance: " + bal
+                + "\n\nOpen the studio and type a prompt.", webapp_kb(uid))
         return
 
     if text.startswith("/balance"):
         u = user(uid)
-        bal = "∞ (админ)" if is_admin(uid) else "<b>" + str(u["gens"]) + "</b>"
-        tg_send(uid, "Баланс: " + bal, webapp_kb(uid))
+        bal = "INF" if is_admin(uid) else str(u["gens"])
+        tg_send(uid, "Balance: " + bal, webapp_kb(uid))
         return
 
     if text.startswith("/buy"):
@@ -249,12 +248,12 @@ def handle_update(upd):
         return
 
     if text.startswith("/studio"):
-        tg_send(uid, "Студия:", webapp_kb(uid))
+        tg_send(uid, "Studio:", webapp_kb(uid))
         return
 
     if text.startswith("/admin"):
         if not is_admin(uid):
-            tg_send(uid, "Ты не админ.")
+            tg_send(uid, "Not admin.")
             return
         p = text.split()
         if len(p) >= 3 and p[1] == "add":
@@ -265,31 +264,30 @@ def handle_update(upd):
                 target, n = arg, "100"
             try:
                 u2 = add_gens(target, int(n))
-                tg_send(uid, "Зачислено " + n + " генераций для " + target + ". Баланс: " + str(u2["gens"]))
+                tg_send(uid, "Added " + n + " for " + target + ". Balance: " + str(u2["gens"]))
             except Exception as e:
-                tg_send(uid, "Ошибка: " + str(e))
+                tg_send(uid, "Error: " + str(e))
         elif len(p) >= 2 and p[1] == "stats":
             d = db()
             us = d["users"]
-            tg_send(uid, "Юзеров: " + str(len(us))
-                    + "\nОплачено: " + str(sum(x.get("paid", 0) for x in us.values()))
-                    + "\nПотрачено: " + str(sum(x.get("spent", 0) for x in us.values())))
+            tg_send(uid, "Users: " + str(len(us))
+                    + "\nPaid: " + str(sum(x.get("paid", 0) for x in us.values()))
+                    + "\nSpent: " + str(sum(x.get("spent", 0) for x in us.values())))
         else:
-            tg_send(uid, "Команды:\n/admin add &lt;uid&gt;:&lt;кол-во&gt;\n/admin stats")
+            tg_send(uid, "Commands:\n/admin add <uid>:<n>\n/admin stats")
         return
 
-    tg_send(uid, "Открой студию кнопкой ниже и впиши промпт там.", webapp_kb(uid))
+    tg_send(uid, "Open the studio with the button below.", webapp_kb(uid))
 
 def send_buy(uid):
     try:
         inv = make_invoice(uid)
         url = inv.get("bot_invoice_url") or inv.get("pay_url") or inv.get("mini_app_invoice_url")
-        kb = {"inline_keyboard": [[{"text": "Оплатить " + str(PACK_USD) + " USDT", "url": url}],
-                                  [{"text": "Проверить оплату", "callback_data": "check"}]]}
-        tg_send(uid, "Пакет: <b>" + str(PACK_GENS) + "</b> генераций за <b>"
-                + str(PACK_USD) + "</b> USDT (CryptoBot).\nПосле оплаты жми «Проверить оплату».", kb)
+        kb = {"inline_keyboard": [[{"text": "Pay " + str(PACK_USD) + " USDT", "url": url}],
+                                  [{"text": "Check payment", "callback_data": "check"}]]}
+        tg_send(uid, "Pack: " + str(PACK_GENS) + " generations for " + str(PACK_USD) + " USDT.", kb)
     except Exception as e:
-        tg_send(uid, "Ошибка оплаты: " + str(e))
+        tg_send(uid, "Pay error: " + str(e))
 
 def poll_loop():
     offset = 0
@@ -312,128 +310,88 @@ app = Flask(__name__)
 
 INDEX_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>PayGenBot1 · Студия</title>
+<title>PayGenBot1</title>
 <style>
-:root{--bg:#0d0f14;--card:#171b25;--line:#252b3a;--txt:#e9ecf4;--dim:#8b93a7;--acc:#5b7cff;--acc2:#8b5bff}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding-bottom:90px}
-header{position:sticky;top:0;z-index:5;background:rgba(13,15,20,.92);backdrop-filter:blur(10px);padding:14px 16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
-header h1{font-size:17px;margin:0;font-weight:700}
-.bal{background:linear-gradient(135deg,var(--acc),var(--acc2));padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600}
-main{padding:14px}
-.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 12px;text-align:left;cursor:pointer;color:var(--txt)}
-.tile .ic{font-size:22px}
-.tile .t{font-size:14px;font-weight:600;margin-top:6px}
-.tile .s{font-size:11px;color:var(--dim);margin-top:2px}
-.tile.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc) inset}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
-label{font-size:12px;color:var(--dim);display:block;margin:8px 0 4px}
-textarea{width:100%;min-height:110px;background:#0f131c;color:var(--txt);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:15px;resize:vertical}
-select,input[type=number],input[type=file]{width:100%;background:#0f131c;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:14px}
+body{margin:0;background:#0d0f14;color:#e9ecf4;font-family:-apple-system,Roboto,sans-serif;padding:14px 14px 90px}
+h1{font-size:17px;margin:0 0 10px}
+.bal{display:inline-block;background:#5b7cff;border-radius:999px;padding:6px 12px;font-size:13px;font-weight:600}
+.card{background:#171b25;border:1px solid #252b3a;border-radius:16px;padding:14px;margin-top:14px}
+label{font-size:12px;color:#8b93a7;display:block;margin:8px 0 4px}
+textarea{width:100%;min-height:110px;background:#0f131c;color:#e9ecf4;border:1px solid #252b3a;border-radius:12px;padding:12px;font-size:15px;box-sizing:border-box;resize:vertical}
+select,input[type=number],input[type=file]{width:100%;box-sizing:border-box;background:#0f131c;color:#e9ecf4;border:1px solid #252b3a;border-radius:10px;padding:10px;font-size:14px}
 .row{display:flex;gap:8px}
 .row>div{flex:1}
-.gen{width:100%;margin-top:14px;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border:0;border-radius:14px;padding:16px;font-size:16px;font-weight:700;cursor:pointer}
+.gen{width:100%;margin-top:14px;background:#5b7cff;color:#fff;border:0;border-radius:14px;padding:16px;font-size:16px;font-weight:700}
 .gen:disabled{opacity:.5}
-video,img.out{width:100%;border-radius:14px;margin-top:12px;background:#000}
-.hint{font-size:12px;color:var(--dim);margin-top:8px}
-.status{font-size:13px;color:var(--dim);margin-top:10px;text-align:center}
+video{width:100%;border-radius:14px;margin-top:12px;background:#000}
+.status{font-size:13px;color:#8b93a7;margin-top:10px;text-align:center}
 .err{color:#ff6b6b}
-nav{position:fixed;left:0;right:0;bottom:0;background:rgba(13,15,20,.95);backdrop-filter:blur(10px);border-top:1px solid var(--line);padding:8px 10px;display:flex;gap:8px}
-nav button{flex:1;background:#171b25;border:1px solid var(--line);color:var(--txt);border-radius:12px;padding:11px;font-size:13px;font-weight:600}
-nav button.pay{background:linear-gradient(135deg,var(--acc),var(--acc2));border:0;color:#fff}
+nav{position:fixed;left:0;right:0;bottom:0;background:#0d0f14;border-top:1px solid #252b3a;padding:8px 10px;display:flex;gap:8px}
+nav button{flex:1;background:#171b25;border:1px solid #252b3a;color:#e9ecf4;border-radius:12px;padding:11px;font-size:13px;font-weight:600}
+nav button.pay{background:#5b7cff;border:0;color:#fff}
 </style></head><body>
-<header><h1>PayGenBot1 · Студия</h1><div class="bal" id="bal">…</div></header>
-<main>
-  <div class="tiles" id="tiles"></div>
-  <div class="card">
-    <label>Промпт — опиши сцену подробно</label>
-    <textarea id="prompt" placeholder="девушка у окна в утреннем свете, медленный наезд камеры, 4k"></textarea>
-    <div class="row">
-      <div><label>Кадров (120–345)</label><input id="frames" type="number" value="124" min="120" max="345"></div>
-      <div><label>Разрешение</label><select id="res">
-        <option value="960x544">960×544 · 16:9</option>
-        <option value="544x960">544×960 · 9:16</option>
-        <option value="768x768">768×768 · 1:1</option>
-      </select></div>
-    </div>
-    <div class="row">
-      <div><label>Сила LoRA</label><input id="scale" type="number" value="1.0" step="0.1" min="-4" max="4"></div>
-      <div><label>Шагов</label><input id="steps" type="number" value="20" min="1" max="50"></div>
-    </div>
-    <label>Первый кадр (необязательно)</label>
-    <input id="image" type="file" accept="image/*">
-    <button class="gen" id="go">🎬 Сгенерировать видео</button>
-    <div class="status" id="status"></div>
-    <div id="out"></div>
+<h1>PayGenBot1 &middot; <span class="bal" id="bal">...</span></h1>
+<div class="card">
+  <label>Prompt</label>
+  <textarea id="prompt" placeholder="cinematic scene, detailed, 4k, slow camera move"></textarea>
+  <div class="row">
+    <div><label>Frames 120-345</label><input id="frames" type="number" value="124" min="120" max="345"></div>
+    <div><label>Resolution</label><select id="res">
+      <option value="960x544">960x544 16:9</option>
+      <option value="544x960">544x960 9:16</option>
+      <option value="768x768">768x768 1:1</option>
+    </select></div>
   </div>
-</main>
+  <div class="row">
+    <div><label>LoRA scale</label><input id="scale" type="number" value="1.0" step="0.1" min="-4" max="4"></div>
+    <div><label>Steps</label><input id="steps" type="number" value="20" min="1" max="50"></div>
+  </div>
+  <label>First frame (optional)</label>
+  <input id="image" type="file" accept="image/*">
+  <button class="gen" id="go">Generate video</button>
+  <div class="status" id="status"></div>
+  <div id="out"></div>
+</div>
 <nav>
-  <button onclick="document.getElementById('prompt').focus()">✍️ Промпт</button>
-  <button onclick="load()">🔄 Баланс</button>
-  <button class="pay" id="buy">💳 Пополнить · 100</button>
+  <button onclick="document.getElementById('prompt').focus()">Prompt</button>
+  <button onclick="load()">Balance</button>
+  <button class="pay" id="buy">Top up 100</button>
 </nav>
 <script>
 var uid = new URLSearchParams(location.search).get('uid') || '0';
-var TILES = [
-  {ic:'🎬', t:'Видео', s:'H3 + NSFW LoRA', p:'кинематографичная сцена, детальная, 4k, плавное движение камеры'},
-  {ic:'👗', t:'Раздеть', s:'из фото — в видео', p:'постепенно снимает одежду, мягкий свет, реалистичная кожа'},
-  {ic:'🔥', t:'Горячие шортс', s:'9:16 вертикально', p:'вертикальное видео 9:16, крупный план, живая мимика, естественный свет'},
-  {ic:'🙂', t:'Замена лица', s:'первый кадр', p:'тот же человек, точное сходство лица, лёгкая улыбка, движение головы'},
-  {ic:'🤸', t:'Поза', s:'ракурс и пластика', p:'поворачивается, меняет позу, тёплый контровой свет'},
-  {ic:'🎭', t:'Костюм', s:'смена образа', p:'в новом костюме, ткань движется, студийный свет'},
-  {ic:'⌨️', t:'Свой промпт', s:'без шаблона', p:''}
-];
-var tilesEl = document.getElementById('tiles');
-TILES.forEach(function(x){
-  var b = document.createElement('button');
-  b.className = 'tile';
-  b.innerHTML = '<div class="ic">' + x.ic + '</div><div class="t">' + x.t + '</div><div class="s">' + x.s + '</div>';
-  b.onclick = function(){
-    document.querySelectorAll('.tile').forEach(function(e){ e.classList.remove('on'); });
-    b.classList.add('on');
-    var ta = document.getElementById('prompt');
-    if (x.p) { ta.value = x.p; }
-    ta.focus();
-    if (x.t.indexOf('шортс') >= 0) { document.getElementById('res').value = '544x960'; }
-    if (x.t === 'Раздеть' || x.t === 'Замена лица') { document.getElementById('image').click(); }
-  };
-  tilesEl.appendChild(b);
-});
 function load(){
   fetch('/api/balance?uid=' + uid).then(function(r){ return r.json(); }).then(function(j){
-    document.getElementById('bal').textContent = j.admin ? '∞ · админ' : j.gens + ' генераций';
+    document.getElementById('bal').textContent = j.admin ? 'unlimited' : j.gens + ' left';
   }).catch(function(){});
 }
 document.getElementById('buy').onclick = function(){
   fetch('/api/pay', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({uid: uid})})
   .then(function(r){ return r.json(); }).then(function(j){
-    if (j.url) { window.open(j.url, '_blank'); document.getElementById('status').textContent = 'Оплати и вернись.'; }
-    else { document.getElementById('status').textContent = j.error || 'Оплата недоступна'; }
+    if (j.url) { window.open(j.url, '_blank'); document.getElementById('status').textContent = 'Pay and come back.'; }
+    else { document.getElementById('status').textContent = j.error || 'Pay unavailable'; }
   });
 };
-function fileToDataURL(f){
+function toDataURL(f){
   return new Promise(function(res){ var rd = new FileReader(); rd.onload = function(){ res(rd.result); }; rd.readAsDataURL(f); });
 }
 document.getElementById('go').onclick = function(){
   var prompt = document.getElementById('prompt').value.trim();
   var st = document.getElementById('status'), out = document.getElementById('out'), btn = document.getElementById('go');
-  if (!prompt) { st.innerHTML = '<span class="err">Впиши промпт</span>'; return; }
+  if (!prompt) { st.innerHTML = '<span class="err">Type a prompt</span>'; return; }
   var wh = document.getElementById('res').value.split('x');
   var f = document.getElementById('image').files[0];
-  var prep = f ? fileToDataURL(f) : Promise.resolve(null);
+  var prep = f ? toDataURL(f) : Promise.resolve(null);
   prep.then(function(image){
-    btn.disabled = true; st.textContent = 'Генерирую… 1–3 минуты'; out.innerHTML = '';
+    btn.disabled = true; st.textContent = 'Generating... 1-3 min'; out.innerHTML = '';
     return fetch('/api/gen', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({uid: uid, prompt: prompt, frames: +document.getElementById('frames').value,
         w: +wh[0], h: +wh[1], scale: +document.getElementById('scale').value,
         steps: +document.getElementById('steps').value, image: image})});
   }).then(function(r){ return r.json(); }).then(function(j){
     if (j.url) {
-      out.innerHTML = '<video controls autoplay playsinline src="' + j.url + '"></video>'
-        + '<p class="hint"><a style="color:#8ab4ff" href="' + j.url + '" target="_blank">Скачать</a></p>';
-      st.textContent = 'Готово'; load();
-    } else { st.innerHTML = '<span class="err">' + (j.error || 'Ошибка') + '</span>'; }
+      out.innerHTML = '<video controls autoplay playsinline src="' + j.url + '"></video>';
+      st.textContent = 'Done'; load();
+    } else { st.innerHTML = '<span class="err">' + (j.error || 'Error') + '</span>'; }
     btn.disabled = false;
   }).catch(function(e){ st.innerHTML = '<span class="err">' + e + '</span>'; btn.disabled = false; });
 };
@@ -456,9 +414,9 @@ def api_gen():
     uid = str(body.get("uid", "0"))
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
-        return jsonify({"error": "пустой промпт"})
+        return jsonify({"error": "empty prompt"})
     if not take_gen(uid):
-        return jsonify({"error": "Нет генераций. Нажми «Пополнить · 100»."})
+        return jsonify({"error": "No generations left"})
     try:
         url = run_replicate(prompt, body.get("image"), body.get("frames", 124),
                             body.get("w", 960), body.get("h", 544),
@@ -500,12 +458,13 @@ def cb_webhook():
         iid = (upd.get("payload") or {}).get("invoice_id")
         uid, st = confirm_invoice(iid)
         if uid and st == "ok":
-            tg_send(uid, "Оплачено ✅ Зачислено <b>" + str(PACK_GENS) + "</b> генераций.", webapp_kb(uid))
+            tg_send(uid, "Paid. Added " + str(PACK_GENS) + " generations.", webapp_kb(uid))
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
     print("PayGenBot1 start, port " + str(PORT), flush=True)
-    print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "ПУСТО"), flush=True)
+    print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
+    print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
     try:
         tg("deleteWebhook", drop_pending_updates=False)
