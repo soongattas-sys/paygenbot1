@@ -503,7 +503,7 @@ def cb_webhook():
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
-        print("token:", (REPLICATE_TOKEN[:3] + "…" + REPLICATE_TOKEN[-4:]) if REPLICATE_TOKEN else "ПУСТО", flush=True)
+    print("PayGenBot1 start, port", PORT, "| admins:", ADMINS, flush=True)
     try:
         tg("deleteWebhook", drop_pending_updates=False)
     except Exception as e:
