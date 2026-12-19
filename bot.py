@@ -3,7 +3,7 @@ import os, json, time, threading, uuid
 import requests
 from flask import Flask, request, jsonify, Response
 
-# ==================== КЛЮЧИ И НАСТРОЙКИ ====================
+# ==================== КЛЮЧИ И НАСТРОЙКИ (всё из Variables) ====================
 BOT_TOKEN        = os.environ.get("BOT_TOKEN", "")
 REPLICATE_TOKEN  = os.environ.get("REPLICATE_TOKEN", "")
 CRYPTOBOT_TOKEN  = os.environ.get("CRYPTOBOT_TOKEN", "")
@@ -12,8 +12,9 @@ PUBLIC_URL       = "https://paygenbot1-production.up.railway.app"
 PORT             = int(os.environ.get("PORT", "8080"))
 ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").split(",") if x.strip()]
 
-MODEL_VERSION    = "26f3b98bb0dcc6f9b0cfaaf191c270ef0a84bfc8d1df3d45b1893d34a4fb86ef"
-LORA             = "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
+# модель по имени, без хэша
+R8_MODEL         = os.environ.get("R8_MODEL", "bghira/minimax-h3-lora-test")
+LORA             = os.environ.get("H3_LORA", "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors")
 LORA_SCALE       = 1.0
 STEPS            = 20
 
@@ -146,7 +147,7 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         inp["seed"] = int(seed)
     if image:
         inp["image"] = image
-        r = requests.post(R8_API + "/models/bghira/minimax-h3-lora-test/predictions",
+    r = requests.post(R8_API + "/models/" + R8_MODEL + "/predictions",
                       headers=r8_headers(), json={"input": inp}, timeout=60)
     if r.status_code >= 400:
         raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
@@ -460,24 +461,6 @@ def api_gen_status():
     jid = request.args.get("job_id", "")
     return jsonify(JOBS.get(jid, {"pending": True}))
 
-@app.post("/api/gen")
-def api_gen():
-    body = request.get_json(silent=True) or {}
-    uid = str(body.get("uid", "0"))
-    prompt = (body.get("prompt") or "").strip()
-    if not prompt:
-        return jsonify({"error": "empty prompt"})
-    if not take_gen(uid):
-        return jsonify({"error": "No generations left"})
-    try:
-        url = run_replicate(prompt, body.get("image"), body.get("frames", 124),
-                            body.get("w", 960), body.get("h", 544),
-                            body.get("scale", LORA_SCALE), body.get("steps", STEPS), body.get("seed"))
-        return jsonify({"url": url})
-    except Exception as e:
-        refund_gen(uid)
-        return jsonify({"error": str(e)})
-
 @app.post("/api/pay")
 def api_pay():
     body = request.get_json(silent=True) or {}
@@ -515,12 +498,13 @@ def cb_webhook():
 
 if __name__ == "__main__":
     print("GenBot start, port " + str(PORT), flush=True)
+    print("model: " + R8_MODEL, flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
     try:
         tg("deleteWebhook", drop_pending_updates=False)
     except Exception as e:
-        print("webhook cleanup:", e)
+        print("webhook cleanup: ", e)
     threading.Thread(target=poll_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT, threaded=True)
