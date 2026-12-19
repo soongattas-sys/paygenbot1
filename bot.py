@@ -12,9 +12,10 @@ PUBLIC_URL       = "https://paygenbot1-production.up.railway.app"
 PORT             = int(os.environ.get("PORT", "8080"))
 ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").split(",") if x.strip()]
 
-# модель по имени, без хэша
-R8_MODEL         = os.environ.get("R8_MODEL", "bghira/minimax-h3-lora-test")
-LORA             = os.environ.get("H3_LORA", "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors")
+MODEL_OWNER      = "bghira"
+MODEL_NAME       = "minimax-h3-lora-test"
+MODEL_VERSION    = "0051fd6cdb71ac35cb7c8fee9e7b94cf440f71b9856e6d75b847b434f78c13ea"
+LORA             = "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
 LORA_SCALE       = 1.0
 STEPS            = 20
 
@@ -147,10 +148,18 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         inp["seed"] = int(seed)
     if image:
         inp["image"] = image
-    r = requests.post(R8_API + "/models/" + R8_MODEL + "/predictions",
-                      headers=r8_headers(), json={"input": inp}, timeout=60)
+
+    # 1) пробуем закреплённой версией
+    r = requests.post(R8_API + "/predictions", headers=r8_headers(),
+                      json={"version": MODEL_VERSION, "input": inp}, timeout=60)
+    # 2) если версию всё же отключили — падаем на вызов по имени модели
+    if r.status_code == 422 and "disabled" in r.text.lower():
+        print("pinned version disabled, fallback to model name", flush=True)
+        r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
+                          headers=r8_headers(), json={"input": inp}, timeout=60)
     if r.status_code >= 400:
         raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
+
     pred = r.json()
     pid = pred["id"]
     t0 = time.time()
@@ -498,7 +507,7 @@ def cb_webhook():
 
 if __name__ == "__main__":
     print("GenBot start, port " + str(PORT), flush=True)
-    print("model: " + R8_MODEL, flush=True)
+    print("version: " + MODEL_VERSION[:8], flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
