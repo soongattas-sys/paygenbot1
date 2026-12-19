@@ -14,12 +14,13 @@ ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").sp
 
 MODEL_OWNER      = "bghira"
 MODEL_NAME       = "minimax-h3-lora-test"
-# живые версии по порядку: первая рабочая побеждает
 MODEL_VERSIONS = [
     "10f925efb0fc8fe56d26e0de4204f0c93c05b31b3efe8ba56e406e0c313c2fdf",
     "0051fd6cdb71ac35cb7c8fee9e7b94cf440f71b9856e6d75b847b434f78c13ea",
 ]
-LORA             = "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
+# только id репозитория, без пути к файлу
+LORA             = "Sentinel7/h3"
+LORA_FILE        = "2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
 LORA_SCALE       = 1.0
 STEPS            = 20
 
@@ -138,19 +139,26 @@ def snap_dim(v, d):
     v = max(256, min(1536, v))
     return v // 32 * 32 or d
 
+def _post_one(ver, inp):
+    return requests.post(R8_API + "/predictions", headers=r8_headers(),
+                         json={"version": ver, "input": inp}, timeout=60)
+
 def _post(inp):
     last = None
     for ver in MODEL_VERSIONS:
-        r = requests.post(R8_API + "/predictions", headers=r8_headers(),
-                          json={"version": ver, "input": inp}, timeout=60)
+        r = _post_one(ver, inp)
         if r.status_code == 422 and "disabled" in r.text.lower():
             print("version disabled: " + ver[:8] + ", next", flush=True)
             last = r
             continue
+        if r.status_code == 422 and "lora_file" in inp:
+            print("lora_file not accepted, retry without it", flush=True)
+            inp2 = dict(inp)
+            inp2.pop("lora_file", None)
+            r = _post_one(ver, inp2)
         if r.status_code >= 400:
             raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
         return r.json()
-    # последний шанс — по имени модели
     r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
                       headers=r8_headers(), json={"input": inp}, timeout=60)
     if r.status_code >= 400:
@@ -158,13 +166,14 @@ def _post(inp):
         raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:200] + " | " + txt)
     return r.json()
 
-def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE, steps=STEPS, seed=None):
+def run_replicate(prompt, image=None, frames=124, w=544, h=960, scale=LORA_SCALE, steps=STEPS, seed=None):
     inp = {
         "prompt": prompt,
         "lora": LORA,
+        "lora_file": LORA_FILE,
         "lora_scale": float(scale),
-        "width": snap_dim(w, 960),
-        "height": snap_dim(h, 544),
+        "width": snap_dim(w, 544),
+        "height": snap_dim(h, 960),
         "num_frames": snap_frames(frames),
         "num_inference_steps": int(steps),
     }
@@ -549,6 +558,7 @@ def cb_webhook():
 
 if __name__ == "__main__":
     print("GenBot start, port " + str(PORT), flush=True)
+    print("lora: " + LORA + " | " + LORA_FILE, flush=True)
     print("versions: " + ",".join(v[:8] for v in MODEL_VERSIONS), flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
