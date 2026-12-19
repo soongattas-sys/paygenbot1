@@ -146,8 +146,8 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         inp["seed"] = int(seed)
     if image:
         inp["image"] = image
-    r = requests.post(R8_API + "/predictions", headers=r8_headers(),
-                      json={"version": MODEL_VERSION, "input": inp}, timeout=60)
+        r = requests.post(R8_API + "/models/bghira/minimax-h3-lora-test/predictions",
+                      headers=r8_headers(), json={"input": inp}, timeout=60)
     if r.status_code >= 400:
         raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
     pred = r.json()
