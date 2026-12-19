@@ -14,7 +14,11 @@ ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").sp
 
 MODEL_OWNER      = "bghira"
 MODEL_NAME       = "minimax-h3-lora-test"
-MODEL_VERSION    = "0051fd6cdb71ac35cb7c8fee9e7b94cf440f71b9856e6d75b847b434f78c13ea"
+# живые версии по порядку: первая рабочая побеждает
+MODEL_VERSIONS = [
+    "10f925efb0fc8fe56d26e0de4204f0c93c05b31b3efe8ba56e406e0c313c2fdf",
+    "0051fd6cdb71ac35cb7c8fee9e7b94cf440f71b9856e6d75b847b434f78c13ea",
+]
 LORA             = "Sentinel7/h3/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
 LORA_SCALE       = 1.0
 STEPS            = 20
@@ -131,8 +135,28 @@ def snap_dim(v, d):
         v = int(v)
     except Exception:
         return d
-    v = max(256, min(1280, v))
+    v = max(256, min(1536, v))
     return v // 32 * 32 or d
+
+def _post(inp):
+    last = None
+    for ver in MODEL_VERSIONS:
+        r = requests.post(R8_API + "/predictions", headers=r8_headers(),
+                          json={"version": ver, "input": inp}, timeout=60)
+        if r.status_code == 422 and "disabled" in r.text.lower():
+            print("version disabled: " + ver[:8] + ", next", flush=True)
+            last = r
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
+        return r.json()
+    # последний шанс — по имени модели
+    r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
+                      headers=r8_headers(), json={"input": inp}, timeout=60)
+    if r.status_code >= 400:
+        txt = last.text[:200] if last is not None else ""
+        raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:200] + " | " + txt)
+    return r.json()
 
 def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE, steps=STEPS, seed=None):
     inp = {
@@ -148,19 +172,7 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         inp["seed"] = int(seed)
     if image:
         inp["image"] = image
-
-    # 1) пробуем закреплённой версией
-    r = requests.post(R8_API + "/predictions", headers=r8_headers(),
-                      json={"version": MODEL_VERSION, "input": inp}, timeout=60)
-    # 2) если версию всё же отключили — падаем на вызов по имени модели
-    if r.status_code == 422 and "disabled" in r.text.lower():
-        print("pinned version disabled, fallback to model name", flush=True)
-        r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
-                          headers=r8_headers(), json={"input": inp}, timeout=60)
-    if r.status_code >= 400:
-        raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
-
-    pred = r.json()
+    pred = _post(inp)
     pid = pred["id"]
     t0 = time.time()
     while pred.get("status") not in ("succeeded", "failed", "canceled"):
@@ -338,6 +350,10 @@ INDEX_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 body{margin:0;background:#0d0f14;color:#e9ecf4;font-family:-apple-system,Roboto,sans-serif;padding:14px 14px 90px}
 h1{font-size:17px;margin:0 0 10px}
 .bal{display:inline-block;background:#5b7cff;border-radius:999px;padding:6px 12px;font-size:13px;font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:12px}
+.tile{background:#171b25;border:1px solid #252b3a;border-radius:14px;padding:14px 12px;text-align:left;color:#e9ecf4;font-size:14px;font-weight:600}
+.tile small{display:block;font-weight:400;font-size:11px;color:#8b93a7;margin-top:3px}
+.tile.on{border-color:#5b7cff}
 .card{background:#171b25;border:1px solid #252b3a;border-radius:16px;padding:14px;margin-top:14px}
 label{font-size:12px;color:#8b93a7;display:block;margin:8px 0 4px}
 textarea{width:100%;min-height:110px;background:#0f131c;color:#e9ecf4;border:1px solid #252b3a;border-radius:12px;padding:12px;font-size:15px;box-sizing:border-box;resize:vertical}
@@ -354,14 +370,15 @@ nav button{flex:1;background:#171b25;border:1px solid #252b3a;color:#e9ecf4;bord
 nav button.pay{background:#5b7cff;border:0;color:#fff}
 </style></head><body>
 <h1>GenBot &middot; <span class="bal" id="bal">...</span></h1>
+<div class="tiles" id="tiles"></div>
 <div class="card">
   <label>Prompt</label>
-  <textarea id="prompt" placeholder="cinematic scene, detailed, 4k, slow camera move"></textarea>
+  <textarea id="prompt" placeholder="cinematic scene, realistic skin, slow camera move"></textarea>
   <div class="row">
     <div><label>Frames 120-345</label><input id="frames" type="number" value="124" min="120" max="345"></div>
     <div><label>Resolution</label><select id="res">
-      <option value="960x544">960x544 16:9</option>
       <option value="544x960">544x960 9:16</option>
+      <option value="960x544">960x544 16:9</option>
       <option value="768x768">768x768 1:1</option>
     </select></div>
   </div>
@@ -369,7 +386,7 @@ nav button.pay{background:#5b7cff;border:0;color:#fff}
     <div><label>LoRA scale</label><input id="scale" type="number" value="1.0" step="0.1" min="-4" max="4"></div>
     <div><label>Steps</label><input id="steps" type="number" value="20" min="1" max="50"></div>
   </div>
-  <label>First frame (optional)</label>
+  <label>Photo (first frame)</label>
   <input id="image" type="file" accept="image/*">
   <button class="gen" id="go">Generate video</button>
   <div class="status" id="status"></div>
@@ -382,7 +399,33 @@ nav button.pay{background:#5b7cff;border:0;color:#fff}
 </nav>
 <script>
 var uid = new URLSearchParams(location.search).get('uid') || '0';
-var pollTimer = null;
+var pr = document.getElementById('prompt');
+var TILES = [
+ {t:'Undress', s:'photo to video', p:'slowly takes off clothes, fabric sliding down, realistic skin texture, soft light, same face, slow push-in, natural motion', need:true, v:true},
+ {t:'Video', s:'text to video', p:'cinematic scene, detailed, 4k, slow camera move', need:false, v:false},
+ {t:'Shorts', s:'9:16 vertical', p:'vertical 9:16, close-up, alive facial expression, natural light', need:false, v:true},
+ {t:'Face', s:'first frame', p:'same person, exact face match, slight smile, head movement', need:true, v:false},
+ {t:'Pose', s:'new angle', p:'turns, changes pose, warm rim light, smooth move', need:false, v:false},
+ {t:'Costume', s:'new outfit', p:'new outfit, fabric moving, studio light, high detail', need:false, v:false}
+];
+TILES.forEach(function(x){
+  var b = document.createElement('button');
+  b.className = 'tile';
+  b.innerHTML = x.t + '<small>' + x.s + '</small>';
+  b.onclick = function(){
+    document.querySelectorAll('.tile').forEach(function(e){ e.classList.remove('on'); });
+    b.classList.add('on');
+    pr.value = x.p;
+    if (x.v) document.getElementById('res').value = '544x960';
+    if (x.need) document.getElementById('image').click();
+    else document.getElementById('status').textContent = 'Photo will be used as first frame.';
+  };
+  document.getElementById('tiles').appendChild(b);
+});
+document.getElementById('image').onchange = function(){
+  var f = this.files[0];
+  if (f) document.getElementById('status').textContent = 'Photo attached: ' + f.name;
+};
 function load(){
   return fetch('/api/balance?uid=' + uid).then(function(r){ return r.json(); }).then(function(j){
     document.getElementById('bal').textContent = j.admin ? 'unlimited' : j.gens + ' left';
@@ -400,7 +443,7 @@ function toDataURL(f){
   return new Promise(function(res){ var rd = new FileReader(); rd.onload = function(){ res(rd.result); }; rd.readAsDataURL(f); });
 }
 document.getElementById('go').onclick = function(){
-  var prompt = document.getElementById('prompt').value.trim();
+  var prompt = pr.value.trim();
   var st = document.getElementById('status'), out = document.getElementById('out'), btn = document.getElementById('go');
   if (!prompt) { st.innerHTML = '<span class="err">Type a prompt</span>'; return; }
   var wh = document.getElementById('res').value.split('x');
@@ -414,16 +457,15 @@ document.getElementById('go').onclick = function(){
         steps: +document.getElementById('steps').value, image: image})});
   }).then(function(r){ return r.json(); }).then(function(j){
     if (j.error) { st.innerHTML = '<span class="err">' + j.error + '</span>'; btn.disabled = false; return; }
-    var jid = j.job_id;
     st.textContent = 'Generating... 1-3 min';
-    pollTimer = setInterval(function(){
-      fetch('/api/gen/status?job_id=' + jid).then(function(r){ return r.json(); }).then(function(s){
+    var t = setInterval(function(){
+      fetch('/api/gen/status?job_id=' + j.job_id).then(function(r){ return r.json(); }).then(function(s){
         if (s.url) {
-          clearInterval(pollTimer);
+          clearInterval(t);
           out.innerHTML = '<video controls autoplay playsinline src="' + s.url + '"></video>';
           st.textContent = 'Done'; load(); btn.disabled = false;
         } else if (s.error) {
-          clearInterval(pollTimer);
+          clearInterval(t);
           st.innerHTML = '<span class="err">' + s.error + '</span>'; btn.disabled = false;
         }
       });
@@ -461,7 +503,7 @@ def api_gen_start():
     JOBS[jid] = {"pending": True}
     threading.Thread(target=gen_worker, daemon=True, args=(
         jid, uid, prompt, body.get("image"), body.get("frames", 124),
-        body.get("w", 960), body.get("h", 544),
+        body.get("w", 544), body.get("h", 960),
         body.get("scale", LORA_SCALE), body.get("steps", STEPS))).start()
     return jsonify({"job_id": jid})
 
@@ -507,7 +549,7 @@ def cb_webhook():
 
 if __name__ == "__main__":
     print("GenBot start, port " + str(PORT), flush=True)
-    print("version: " + MODEL_VERSION[:8], flush=True)
+    print("versions: " + ",".join(v[:8] for v in MODEL_VERSIONS), flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
