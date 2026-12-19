@@ -1,4 +1,4 @@
-import os, json, time, threading
+import os, json, time, threading, uuid
 
 import requests
 from flask import Flask, request, jsonify, Response
@@ -26,6 +26,7 @@ R8_API = "https://api.replicate.com/v1"
 CB_API = "https://pay.crypt.bot/api"
 DB_PATH = os.environ.get("DB_PATH", "/data/db.json")
 _lock = threading.Lock()
+JOBS = {}
 
 # ==================== БАЗА ====================
 def _db_load():
@@ -95,8 +96,7 @@ def refund_gen(uid):
 # ==================== TELEGRAM ====================
 def tg(method, **data):
     try:
-        url = TG_API + "/" + method
-        return requests.post(url, json=data, timeout=40).json()
+        return requests.post(TG_API + "/" + method, json=data, timeout=40).json()
     except Exception as e:
         print("TG ERR", method, e)
         return {}
@@ -169,6 +169,14 @@ def run_replicate(prompt, image=None, frames=124, w=960, h=544, scale=LORA_SCALE
         raise RuntimeError("empty output")
     return out
 
+def gen_worker(job_id, uid, prompt, image, frames, w, h, scale, steps):
+    try:
+        url = run_replicate(prompt, image, frames, w, h, scale, steps)
+        JOBS[job_id] = {"url": url}
+    except Exception as e:
+        refund_gen(uid)
+        JOBS[job_id] = {"error": str(e)}
+
 # ==================== CRYPTOBOT ====================
 def cb(method, **data):
     try:
@@ -221,8 +229,13 @@ def handle_update(upd):
     if cbq:
         uid = cbq["from"]["id"]
         tg("answerCallbackQuery", callback_query_id=cbq["id"])
-        if cbq.get("data") == "buy":
+        data = cbq.get("data")
+        if data == "buy":
             send_buy(uid)
+        elif data == "check":
+            d = db()
+            u = d["users"].get(str(uid), {})
+            tg_send(uid, "Balance: " + ("INF" if is_admin(uid) else str(u.get("gens", 0))), webapp_kb(uid))
         return
     if not msg:
         return
@@ -233,7 +246,7 @@ def handle_update(upd):
         u = user(uid)
         tag = " [ADMIN]" if is_admin(uid) else ""
         bal = "INF" if is_admin(uid) else str(u["gens"])
-        tg_send(uid, "PayGenBot1" + tag + "\nMiniMax H3 + NSFW LoRA\n\nBalance: " + bal
+        tg_send(uid, "GenBot" + tag + "\nMiniMax H3 + NSFW LoRA\n\nBalance: " + bal
                 + "\n\nOpen the studio and type a prompt.", webapp_kb(uid))
         return
 
@@ -310,7 +323,7 @@ app = Flask(__name__)
 
 INDEX_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>PayGenBot1</title>
+<title>GenBot</title>
 <style>
 body{margin:0;background:#0d0f14;color:#e9ecf4;font-family:-apple-system,Roboto,sans-serif;padding:14px 14px 90px}
 h1{font-size:17px;margin:0 0 10px}
@@ -330,7 +343,7 @@ nav{position:fixed;left:0;right:0;bottom:0;background:#0d0f14;border-top:1px sol
 nav button{flex:1;background:#171b25;border:1px solid #252b3a;color:#e9ecf4;border-radius:12px;padding:11px;font-size:13px;font-weight:600}
 nav button.pay{background:#5b7cff;border:0;color:#fff}
 </style></head><body>
-<h1>PayGenBot1 &middot; <span class="bal" id="bal">...</span></h1>
+<h1>GenBot &middot; <span class="bal" id="bal">...</span></h1>
 <div class="card">
   <label>Prompt</label>
   <textarea id="prompt" placeholder="cinematic scene, detailed, 4k, slow camera move"></textarea>
@@ -354,14 +367,16 @@ nav button.pay{background:#5b7cff;border:0;color:#fff}
 </div>
 <nav>
   <button onclick="document.getElementById('prompt').focus()">Prompt</button>
-  <button onclick="load()">Balance</button>
+  <button id="balance">Balance</button>
   <button class="pay" id="buy">Top up 100</button>
 </nav>
 <script>
 var uid = new URLSearchParams(location.search).get('uid') || '0';
+var pollTimer = null;
 function load(){
-  fetch('/api/balance?uid=' + uid).then(function(r){ return r.json(); }).then(function(j){
+  return fetch('/api/balance?uid=' + uid).then(function(r){ return r.json(); }).then(function(j){
     document.getElementById('bal').textContent = j.admin ? 'unlimited' : j.gens + ' left';
+    return j;
   }).catch(function(){});
 }
 document.getElementById('buy').onclick = function(){
@@ -382,18 +397,33 @@ document.getElementById('go').onclick = function(){
   var f = document.getElementById('image').files[0];
   var prep = f ? toDataURL(f) : Promise.resolve(null);
   prep.then(function(image){
-    btn.disabled = true; st.textContent = 'Generating... 1-3 min'; out.innerHTML = '';
-    return fetch('/api/gen', {method:'POST', headers:{'Content-Type':'application/json'},
+    btn.disabled = true; st.textContent = 'Starting...'; out.innerHTML = '';
+    return fetch('/api/gen/start', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({uid: uid, prompt: prompt, frames: +document.getElementById('frames').value,
         w: +wh[0], h: +wh[1], scale: +document.getElementById('scale').value,
         steps: +document.getElementById('steps').value, image: image})});
   }).then(function(r){ return r.json(); }).then(function(j){
-    if (j.url) {
-      out.innerHTML = '<video controls autoplay playsinline src="' + j.url + '"></video>';
-      st.textContent = 'Done'; load();
-    } else { st.innerHTML = '<span class="err">' + (j.error || 'Error') + '</span>'; }
-    btn.disabled = false;
+    if (j.error) { st.innerHTML = '<span class="err">' + j.error + '</span>'; btn.disabled = false; return; }
+    var jid = j.job_id;
+    st.textContent = 'Generating... 1-3 min';
+    pollTimer = setInterval(function(){
+      fetch('/api/gen/status?job_id=' + jid).then(function(r){ return r.json(); }).then(function(s){
+        if (s.url) {
+          clearInterval(pollTimer);
+          out.innerHTML = '<video controls autoplay playsinline src="' + s.url + '"></video>';
+          st.textContent = 'Done'; load(); btn.disabled = false;
+        } else if (s.error) {
+          clearInterval(pollTimer);
+          st.innerHTML = '<span class="err">' + s.error + '</span>'; btn.disabled = false;
+        }
+      });
+    }, 3000);
   }).catch(function(e){ st.innerHTML = '<span class="err">' + e + '</span>'; btn.disabled = false; });
+};
+document.getElementById('balance').onclick = function(){
+  load().then(function(j){
+    document.getElementById('status').textContent = 'Balance: ' + (j && j.admin ? 'unlimited' : (j ? j.gens + ' left' : '?'));
+  });
 };
 load();
 </script></body></html>"""
@@ -407,6 +437,28 @@ def api_balance():
     uid = request.args.get("uid", "0")
     u = user(uid)
     return jsonify({"gens": u["gens"], "admin": is_admin(uid)})
+
+@app.post("/api/gen/start")
+def api_gen_start():
+    body = request.get_json(silent=True) or {}
+    uid = str(body.get("uid", "0"))
+    prompt = (body.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"error": "empty prompt"})
+    if not take_gen(uid):
+        return jsonify({"error": "No generations left"})
+    jid = uuid.uuid4().hex
+    JOBS[jid] = {"pending": True}
+    threading.Thread(target=gen_worker, daemon=True, args=(
+        jid, uid, prompt, body.get("image"), body.get("frames", 124),
+        body.get("w", 960), body.get("h", 544),
+        body.get("scale", LORA_SCALE), body.get("steps", STEPS))).start()
+    return jsonify({"job_id": jid})
+
+@app.get("/api/gen/status")
+def api_gen_status():
+    jid = request.args.get("job_id", "")
+    return jsonify(JOBS.get(jid, {"pending": True}))
 
 @app.post("/api/gen")
 def api_gen():
@@ -462,7 +514,7 @@ def cb_webhook():
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
-    print("PayGenBot1 start, port " + str(PORT), flush=True)
+    print("GenBot start, port " + str(PORT), flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
