@@ -52,7 +52,6 @@ def balance(c,u):
     return c.execute('SELECT gens FROM users WHERE uid=?',(u,)).fetchone()[0]
 
 def _verify_init_data(raw):
-    """Проверка подписи Telegram WebApp initData. Возвращает uid или None."""
     if not raw or not TOKEN:
         return None
     try:
@@ -78,7 +77,6 @@ def auth():
     raw = request.headers.get('X-Telegram-Init-Data', '')
     uid = _verify_init_data(raw)
     if uid is None:
-        # мягкий режим: если подписи нет, берём uid из query-параметра (?uid=...)
         q = request.args.get('uid') or ''
         if q.isdigit() and int(q) > 0:
             uid = int(q)
@@ -492,13 +490,27 @@ nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
 var tg = window.Telegram && window.Telegram.WebApp;
 var kind = 'photo';
 var busy = false;
-var uidParam = new URLSearchParams(location.search).get('uid') || '';
+function uidFromTelegram(){
+  try {
+    if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
+      return String(tg.initDataUnsafe.user.id);
+    }
+    if (tg && tg.initData) {
+      var p = new URLSearchParams(tg.initData);
+      var u = p.get('user');
+      if (u) { var j = JSON.parse(u); if (j && j.id) return String(j.id); }
+    }
+  } catch(e){}
+  return new URLSearchParams(location.search).get('uid') || '';
+}
+var uidParam = uidFromTelegram();
 function initData(){ return (tg && tg.initData) ? tg.initData : ''; }
 function api(path, opts){
   opts = opts || {};
-  var sep = path.indexOf('?') >= 0 ? '&' : '?';
   var url = path;
-  if (uidParam && path.indexOf('uid=') < 0) url = path + sep + 'uid=' + encodeURIComponent(uidParam);
+  if (uidParam && path.indexOf('uid=') < 0) {
+    url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 'uid=' + encodeURIComponent(uidParam);
+  }
   opts.headers = Object.assign({'X-Telegram-Init-Data': initData()}, opts.headers||{});
   return fetch(url, opts).then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||('HTTP '+r.status)); return j; }); });
 }
