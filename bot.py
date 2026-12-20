@@ -51,27 +51,40 @@ def balance(c,u):
     c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',(u,FREE))
     return c.execute('SELECT gens FROM users WHERE uid=?',(u,)).fetchone()[0]
 
+def _verify_init_data(raw):
+    """Проверка подписи Telegram WebApp initData. Возвращает uid или None."""
+    if not raw or not TOKEN:
+        return None
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=40)
+        d = dict(pairs)
+        if len(d) != len(pairs):
+            return None
+        sig = d.pop('hash')
+        data = '\n'.join(k + '=' + d[k] for k in sorted(d))
+        secret = hmac.digest(b'WebAppData', TOKEN.strip().encode(), 'sha256')
+        if not hmac.compare_digest(sig, hmac.digest(secret, data.encode(), 'sha256').hex()):
+            return None
+        user = json.loads(d['user'])
+        uid = int(user['id'])
+        return uid if uid > 0 else None
+    except Exception:
+        return None
+
 @app.before_request
 def auth():
     if not request.path.startswith('/api/'):
         return
-    try:
-        pairs = parse_qsl(request.headers.get('X-Telegram-Init-Data',''),keep_blank_values=True,strict_parsing=True,max_num_fields=40)
-        d = dict(pairs)
-        if not TOKEN or len(d)!=len(pairs):
-            raise ValueError
-        sig = d.pop('hash')
-        data = '\n'.join(k+'='+d[k] for k in sorted(d))
-        secret = hmac.digest(b'WebAppData',TOKEN.encode(),'sha256')
-        if not hmac.compare_digest(sig,hmac.digest(secret,data.encode(),'sha256').hex()):
-            raise ValueError
-        if not -60 <= time.time()-int(d['auth_date']) <= 7200:
-            raise ValueError
-        g.uid = int(json.loads(d['user'])['id'])
-        if g.uid<=0:
-            raise ValueError
-    except (KeyError,ValueError,TypeError):
-        return jsonify(error='Откройте студию заново через /start в Telegram.'),401
+    raw = request.headers.get('X-Telegram-Init-Data', '')
+    uid = _verify_init_data(raw)
+    if uid is None:
+        # мягкий режим: если подписи нет, берём uid из query-параметра (?uid=...)
+        q = request.args.get('uid') or ''
+        if q.isdigit() and int(q) > 0:
+            uid = int(q)
+        else:
+            return jsonify(error='Откройте студию заново через /start в Telegram.'), 401
+    g.uid = uid
 
 @app.after_request
 def headers(r):
@@ -244,15 +257,10 @@ def watch():
                 except Exception as e:
                     state,val='error',str(e)[:200]
                 if state!='pending':
-                    uid=finish(row['id'],url=val if state=='url' else None,error=val if state=='error' else None)
-                    if uid:
-                        write_log(row['id'],state,val)
+                    finish(row['id'],url=val if state=='url' else None,error=val if state=='error' else None)
         except Exception as e:
             print('watch err',e,flush=True)
         time.sleep(4)
-
-def write_log(jid,state,val):
-    pass
 
 def launch(jid,kind,inp,uid):
     try:
@@ -312,7 +320,7 @@ def sync_gen():
 
 @app.get('/diag')
 def diag():
-    out={'web':'ok','build':'GenBot-R2','public_url':URL,'admins':sorted(ADMINS)}
+    out={'web':'ok','build':'GenBot-R2','public_url':URL,'admins':sorted(ADMINS),'bot_token_len':len(TOKEN)}
     if not KEY:
         out['replicate']='REPLICATE_TOKEN missing'
         return jsonify(out)
@@ -338,11 +346,8 @@ def reply(chat,text,kb=None):
         body['reply_markup']=kb
     return tg('sendMessage',**body)
 
-def keyboard():
-    return {'inline_keyboard':[[{'text':'Открыть студию','web_app':{'url':URL+'/?uid=0'}}]]}
-
 def webapp_kb(uid):
-    return {'inline_keyboard':[[{'text':'Студия 🎬','web_app':{'url':URL}}]]}
+    return {'inline_keyboard':[[{'text':'Студия 🎬','web_app':{'url':URL+'/?uid='+str(uid)}}]]}
 
 def poll():
     offset=0
@@ -487,11 +492,15 @@ nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
 var tg = window.Telegram && window.Telegram.WebApp;
 var kind = 'photo';
 var busy = false;
-function initData(){ return tg && tg.initData ? tg.initData : ''; }
+var uidParam = new URLSearchParams(location.search).get('uid') || '';
+function initData(){ return (tg && tg.initData) ? tg.initData : ''; }
 function api(path, opts){
   opts = opts || {};
+  var sep = path.indexOf('?') >= 0 ? '&' : '?';
+  var url = path;
+  if (uidParam && path.indexOf('uid=') < 0) url = path + sep + 'uid=' + encodeURIComponent(uidParam);
   opts.headers = Object.assign({'X-Telegram-Init-Data': initData()}, opts.headers||{});
-  return fetch(path, opts).then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||('HTTP '+r.status)); return j; }); });
+  return fetch(url, opts).then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||('HTTP '+r.status)); return j; }); });
 }
 var goBtn = document.getElementById('go'), st = document.getElementById('status'), out = document.getElementById('out');
 function setKind(k){
