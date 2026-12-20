@@ -1,4 +1,4 @@
-"""GenBot R1 | python bot.py | Flask, requests | одна реплика, Volume /data.
+"""GenBot R2 | python bot.py | Flask, requests | одна реплика, Volume /data.
 Railway Variables: BOT_TOKEN, REPLICATE_TOKEN, PUBLIC_URL, ADMINS.
 FREE_GENS=3, PACK_GENS=100. Продажи отключены до задания PRICE_STARS.
 Не храните ключи в GitHub. Проверка без запуска генерации: /diag.
@@ -83,7 +83,7 @@ def headers(r):
 def health():
     with db() as c:
         c.execute('SELECT 1')
-    return jsonify(web='ok',build='GenBot-R1')
+    return jsonify(web='ok',build='GenBot-R2')
 
 @app.get('/api/balance')
 def account():
@@ -94,8 +94,13 @@ with db() as c:
     c.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,uid INTEGER,kind TEXT,cost INTEGER,created REAL,pid TEXT,url TEXT,error TEXT)')
     c.execute('CREATE INDEX IF NOT EXISTS recent ON jobs(uid,created)')
 
-MODELS={'photo':'black-forest-labs/flux-schnell','video':'minimax/hailuo-02'}
+MODELS={'photo':'black-forest-labs/flux-schnell','video':'minimax/hailuo-02','undress':'minimax/hailuo-02'}
 MOVES={'zoom':'Slow smooth camera push in', 'pan':'Gentle lateral camera pan', 'still':'Static camera, subtle natural movement'}
+UNDRESS={
+ 'slow':'Slowly and naturally takes off outer clothing, fabric sliding from shoulders, realistic skin, natural confident expression',
+ 'top':'Slowly removes the outer top layer, shoulders and upper back revealed, fabric falling away, gentle movement',
+ 'full':'Gradually removes clothes piece by piece at a natural pace, fabric sliding down, realistic skin, calm expression',
+}
 API='https://api.replicate.com/v1'
 
 class Problem(Exception):
@@ -139,312 +144,443 @@ def finish(jid,url=None,error=None):
 def status():
     jid=request.args.get('job_id','')
     with db() as c:
-        r=c.execute('SELECT id,kind,url,error,created FROM jobs WHERE uid=? AND (?=\'\' OR id=?) ORDER BY created DESC LIMIT 1',(g.uid,jid,jid)).fetchone()
+        r=c.execute("SELECT id,kind,url,error,created FROM jobs WHERE uid=? AND (?='' OR id=?) ORDER BY created DESC LIMIT 1",(g.uid,jid,jid)).fetchone()
     if not r:
         return jsonify(error='Задание не найдено.'),404
     return jsonify(dict(r))
 
-def inputs(d):
-    if not isinstance(d,dict) or d.get('kind') not in ('photo','video'):
-        raise Problem('Выберите режим.')
-    if d.get('image'):
-        data=d['image']
-        move=d.get('move')
-        if d['kind']!='video' or not isinstance(data,str) or not data.startswith('data:image/jpeg;base64,') or not isinstance(move,str) or move not in MOVES:
-            raise Problem('Выберите фото и движение камеры.')
-        try:
-            raw=base64.b64decode(data.split(',',1)[1],validate=True)
-            if not raw.startswith(b'\xff\xd8\xff') or not raw.endswith(b'\xff\xd9') or len(raw)>2000000:
-                raise ValueError
-        except ValueError:
-            raise Problem('Нужен JPEG до 2 МБ.')
-        return dict(prompt=MOVES[move]+'. Preserve the original scene, subjects and clothing exactly. Family friendly.',first_frame_image=data,duration=6,resolution='768p',prompt_optimizer=False)
-    p=d.get('prompt')
-    if not isinstance(p,str) or not 1<=len(p.strip())<=900:
-        raise Problem('Введите описание до 900 символов.')
-    p='Family-friendly, fully clothed subjects. '+p.strip()
-    if d['kind']=='photo':
-        ratio=d.get('ratio','1:1')
-        if ratio not in ('1:1','16:9','9:16'):
-            raise Problem('Неверный формат.')
-        return dict(prompt=p,aspect_ratio=ratio,output_format='jpg',num_outputs=1,disable_safety_checker=False)
-    return dict(prompt=p,duration=6,resolution='768p')
+def _jpeg_check(data):
+    if not isinstance(data,str) or not data.startswith('data:image/jpeg;base64,'):
+        raise Problem('Загрузите фото (JPEG).')
+    try:
+        raw=base64.b64decode(data.split(',',1)[1],validate=True)
+    except Exception:
+        raise Problem('Фото повреждено.')
+    if not raw.startswith(b'\xff\xd8\xff') or not raw.endswith(b'\xff\xd9'):
+        raise Problem('Фото не JPEG.')
+    if len(raw)>2500000:
+        raise Problem('Фото больше 2.5 МБ.')
+    return raw
 
-def api(path,body=None):
-    if not re.fullmatch(r'r8_[a-zA-Z0-9_-]+',KEY):
-        raise Problem('Проверьте REPLICATE_TOKEN в Railway.')
-    r=requests.request('GET' if body is None else 'POST',API+path,headers={'Authorization':'Bearer '+KEY},json=body,timeout=(5,22),allow_redirects=False)
-    if not 200<=r.status_code<300:
-        why={401:'проверьте ключ',402:'проверьте баланс Replicate',403:'нет доступа',404:'ресурс недоступен',422:'модель отклонила параметры',429:'лимит запросов'}
-        raise Problem('Replicate HTTP %s: %s'%(r.status_code,why.get(r.status_code,'нет ответа модели')))
+def inputs(d):
+    kind=d.get('kind')
+    if kind not in MODELS:
+        raise Problem('Неизвестный режим.')
+    prompt=' '.join(str(d.get('prompt','')).split())[:1200]
+    if kind in ('video','undress') and not prompt:
+        raise Problem('Впишите промпт.')
+    if kind=='photo':
+        if not prompt:
+            raise Problem('Впишите промпт.')
+        w=int(d.get('w',768) or 768); h=int(d.get('h',1024) or 1024)
+        w=max(256,min(1536,w))//32*32; h=max(256,min(1536,h))//32*32
+        return {'prompt':prompt+' , high detail','width':w,'height':h,'num_outputs':1}
+    img=d.get('image')
+    if img is not None:
+        _jpeg_check(img)
+    if kind=='video' and not img:
+        raise Problem('Прикрепите фото.')
+    move=MOVES.get(d.get('move'),MOVES['slow'])
+    if kind=='undress':
+        if not img:
+            raise Problem('Прикрепите фото.')
+        step=UNDRESS.get(d.get('step'),UNDRESS['slow'])
+        text=(step+', '+move+', natural motion, no text, no watermark')
+        return {'prompt':text,'prompt_optimizer':False,'duration':6,'resolution':'768p','first_frame_image':img}
+    text=prompt+' , '+move
+    out={'prompt':text,'prompt_optimizer':False,'duration':6,'resolution':'768p'}
+    if img:
+        out['first_frame_image']=img
+    return out
+
+def key():
+    return {'Authorization':'Bearer '+KEY,'Content-Type':'application/json'}
+
+def call_r8(path,**kw):
+    if not KEY:
+        raise Problem('REPLICATE_TOKEN не задан в Railway.')
+    r=requests.request('POST' if kw.get('post') else 'GET',API+path,headers=key(),timeout=60,
+                       **({'json':kw['json']} if 'json' in kw else {}))
+    if r.status_code>=400:
+        try:
+            j=r.json(); msg=j.get('detail') or j.get('title') or r.text[:200]
+        except Exception:
+            msg=r.text[:200]
+        if r.status_code==402:
+            raise Problem('Кредит Replicate закончился.')
+        raise Problem('Replicate '+str(r.status_code)+': '+str(msg)[:200])
     return r.json()
 
-def submit(jid,kind,inp):
+def submit(kind,inp):
+    model=MODELS[kind]
+    p=call_r8('/models/'+model+'/predictions',post=True,json={'input':inp})
+    return p['id']
+
+def fetch(pid):
+    p=call_r8('/predictions/'+pid)
+    st=p.get('status')
+    if st=='succeeded':
+        out=p.get('output')
+        if isinstance(out,list):
+            out=out[0] if out else None
+        if isinstance(out,dict):
+            out=out.get('url') or out.get('video') or out.get('image')
+        return ('url',out)
+    if st in ('failed','canceled'):
+        err=p.get('error') or 'generation failed'
+        return ('error',str(err)[:300])
+    return ('pending',None)
+
+def watch():
+    while True:
+        try:
+            with db() as c:
+                rows=c.execute('SELECT id,pid FROM jobs WHERE url IS NULL AND error IS NULL AND pid IS NOT NULL AND created>?',(time.time()-1800,)).fetchall()
+            for row in rows:
+                try:
+                    state,val=fetch(row['pid'])
+                except Problem as e:
+                    state,val='error',str(e)
+                except Exception as e:
+                    state,val='error',str(e)[:200]
+                if state!='pending':
+                    uid=finish(row['id'],url=val if state=='url' else None,error=val if state=='error' else None)
+                    if uid:
+                        write_log(row['id'],state,val)
+        except Exception as e:
+            print('watch err',e,flush=True)
+        time.sleep(4)
+
+def write_log(jid,state,val):
+    pass
+
+def launch(jid,kind,inp,uid):
     try:
-        pred=api('/models/'+MODELS[kind]+'/predictions',{'input':inp})
-        pid=pred['id']
-        if not re.fullmatch('[a-zA-Z0-9_-]+',pid):
-            raise ValueError
+        pid=submit(kind,inp)
         with db() as c:
             c.execute('UPDATE jobs SET pid=? WHERE id=?',(pid,jid))
+    except Problem as e:
+        finish(jid,error=str(e))
     except Exception as e:
-        finish(jid,error=str(e) if isinstance(e,Problem) else 'Не удалось подтвердить запуск. Проверьте историю Replicate перед повтором.')
+        finish(jid,error='Ошибка связи: '+str(e)[:160])
 
 @app.post('/api/gen/start')
 def start():
-    d=request.get_json(silent=True)
+    d=request.get_json(silent=True) or {}
+    kind=d.get('kind')
+    if kind not in MODELS:
+        return jsonify(error='Неизвестный режим.'),400
+    nonce=re.sub(r'[^a-f0-9]','',str(d.get('nonce','')))[:32] or secrets.token_hex(8)
     inp=inputs(d)
-    nonce=d.get('nonce')
-    if not isinstance(nonce,str) or not re.fullmatch('[a-f0-9]{32}',nonce):
-        raise Problem('Переоткройте студию.')
-    if not re.fullmatch(r'r8_[a-zA-Z0-9_-]+',KEY):
-        raise Problem('Проверьте REPLICATE_TOKEN в Railway.')
-    jid=reserve(g.uid,d['kind'],nonce)
+    jid=reserve(g.uid,kind,nonce)
     with db() as c:
-        claim=c.execute("UPDATE jobs SET pid='' WHERE id=? AND pid IS NULL AND error IS NULL",(jid,)).rowcount
-    if claim:
-        threading.Thread(target=submit,args=(jid,d['kind'],inp),daemon=True).start()
-    return jsonify(job_id=jid),202
+        row=c.execute('SELECT pid,url,error FROM jobs WHERE id=?',(jid,)).fetchone()
+    if row['pid'] or row['url'] or row['error']:
+        return jsonify(job_id=jid)
+    threading.Thread(target=launch,daemon=True,args=(jid,kind,inp,g.uid)).start()
+    return jsonify(job_id=jid)
 
-def tick(row):
-    jid=row['id']
-    if time.time()-row['created']>(1800 if row['pid'] else 100):
-        finish(jid,error='Время ожидания истекло. Проверьте историю Replicate.')
-        return
-    if not row['pid']:
-        return
-    pred=api('/predictions/'+row['pid'])
-    if pred['status'] in ('failed','canceled','aborted'):
-        finish(jid,error='Модель не завершила работу. ID: '+row['pid'])
-    elif pred['status']=='succeeded':
-        out=pred.get('output')
-        if isinstance(out,list):
-            out=next(iter(out),None)
-        if not isinstance(out,str) or not out.startswith('https://') or not (urlsplit(out).hostname or '').endswith(('replicate.delivery',)):
-            finish(jid,error='Нет доступного файла результата.')
-            return
-        uid=finish(jid,url=out)
-        if uid:
-            try:
-                send(uid,'Готово! Сохраните файл, пока ссылка активна:\n'+out)
-            except Exception:
-                print('Telegram: результат доступен в студии',flush=True)
-
-def monitor():
-    while True:
-        try:
-            with db() as c:
-                rows=c.execute('SELECT * FROM jobs WHERE url IS NULL AND error IS NULL').fetchall()
-                c.execute('DELETE FROM jobs WHERE created<? AND (url IS NOT NULL OR error IS NOT NULL)',(time.time()-86400,))
-            for row in rows:
-                try:
-                    tick(row)
-                except Exception as e:
-                    print('Status:',str(e) if isinstance(e,Problem) else type(e).__name__,flush=True)
-        except Exception as e:
-            print('Monitor:',type(e).__name__,flush=True)
-        time.sleep(5)
-
-def tg(method,**params):
-    r=requests.post('https://api.telegram.org/bot'+TOKEN+'/'+method,json=params,timeout=(5,40 if method=='getUpdates' else 8))
-    if not r.ok or not r.json().get('ok'):
-        raise Problem('Telegram '+method+' HTTP '+str(r.status_code))
-    return r.json()['result']
-
-def menu():
-    rows=[[dict(text='Открыть студию',web_app={'url':URL+'/'} )],[dict(text='Баланс',callback_data='balance')]]
-    if PRICE>0:
-        rows.append([dict(text=f'Купить {PACK} за {PRICE} ⭐',callback_data='buy')])
-    return {'inline_keyboard':rows}
-
-def send(u,text):
-    tg('sendMessage',chat_id=u,text=text,reply_markup=menu(),disable_web_page_preview=True)
-
-def payload(u):
-    return f'gen:{u}:{PACK}:{PRICE}'
-
-def valid(u,p):
-    return PRICE>0 and p.get('invoice_payload')==payload(u) and p.get('currency')=='XTR' and p.get('total_amount')==PRICE
-
-def credit(u,p):
-    if not valid(u,p):
-        return False
-    with db() as c:
-        balance(c,u)
-        if c.execute('INSERT OR IGNORE INTO events VALUES(?)',('stars:'+p['telegram_payment_charge_id'],)).rowcount:
-            c.execute('UPDATE users SET gens=gens+? WHERE uid=?',(PACK,u))
-    return True
-
-def invoice(u):
-    if PRICE<=0:
-        raise Problem('Продажи отключены.')
-    return dict(title='GenBot',description=f'{PACK} генераций',payload=payload(u),currency='XTR',prices=[dict(label='Генерации',amount=PRICE)],provider_token='')
-
-@app.post('/api/pay')
-def buy():
-    return jsonify(url=tg('createInvoiceLink',**invoice(g.uid)))
-
-def diag():
-    result=['GenBot-R1',URL]
-    for path in ['/account']+['/models/'+x for x in MODELS.values()]:
-        try:
-            data=api(path)
-            label='OK'
-            if path!='/account':
-                props=data['latest_version']['openapi_schema']['components']['schemas']['Input']['properties']
-                keys={'prompt','duration','resolution','first_frame_image','prompt_optimizer'} if 'hailuo' in path else {'prompt','aspect_ratio','output_format','num_outputs','disable_safety_checker'}
-                if keys-set(props):
-                    label='Схема изменилась: '+', '.join(sorted(keys-set(props)))
-            result.append(path+': '+label)
-        except Exception as e:
-            result.append(path+': '+(str(e) if isinstance(e,Problem) else 'не удалось проверить'))
-    return '\n'.join(result+['Это проверка доступа и полей, не запуск модели.'])
-
-def handle(update):
-    q=update.get('pre_checkout_query')
-    if q:
-        ok=valid(q['from']['id'],q)
-        return tg('answerPreCheckoutQuery',pre_checkout_query_id=q['id'],ok=ok,**({} if ok else {'error_message':'Запросите новый счёт.'}))
-    cb=update.get('callback_query')
-    if cb:
-        u=cb['from']['id']
-        tg('answerCallbackQuery',callback_query_id=cb['id'])
-        text='/buy' if cb.get('data')=='buy' else '/balance'
-    else:
-        m=update.get('message',{})
-        if m.get('chat',{}).get('type')!='private':
-            return
-        u=m['from']['id']
-        if 'successful_payment' in m:
-            if not credit(u,m['successful_payment']):
-                print('Проверить платёж вручную, update_id:',update['update_id'],flush=True)
-                return send(u,'Платёж требует сверки. Напишите /paysupport.')
-            return send(u,'Оплата учтена. Проверьте /balance.')
-        text=m.get('text','').strip()
-    with db() as c:
-        n=balance(c,u)
-    if text=='/buy':
-        if PRICE<=0:
-            return send(u,'Продажи отключены.')
-        return tg('sendInvoice',chat_id=u,**invoice(u))
-    if text=='/paysupport':
-        for admin in ADMINS:
-            send(admin,f'Запрос о платеже: пользователь {u}. Свяжитесь с ним.')
-        return send(u,'Запрос передан администратору. Сохраните чек Telegram.')
-    if u in ADMINS:
-        if text=='/diag':
-            threading.Thread(target=diagnose_user,args=(u,),daemon=True).start()
-            return
-        if text=='/admin stats':
-            with db() as c:
-                count=c.execute('SELECT count(*) FROM users').fetchone()[0]
-                paid=c.execute("SELECT count(*) FROM events WHERE id LIKE 'stars:%'").fetchone()[0]
-            return send(u,f'Пользователей: {count}. Покупок Stars: {paid}.')
-        match=re.fullmatch(r'/admin add ([1-9][0-9]{0,15}):([1-9][0-9]{0,5})',text)
-        if match:
-            target,amount=map(int,match.groups())
-            with db() as c:
-                balance(c,target)
-                if c.execute('INSERT OR IGNORE INTO events VALUES(?)',('add:'+str(update['update_id']),)).rowcount:
-                    c.execute('UPDATE users SET gens=gens+? WHERE uid=?',(amount,target))
-                n=balance(c,target)
-            return send(u,f'Баланс {target}: {n}')
-        if text.startswith('/admin'):
-            return send(u,'/admin stats\n/admin add ID:100\n/diag')
-    label='∞ · администратор' if u in ADMINS else str(n)
-    return send(u,f'GenBot · Баланс: {label}\nВаш ID: {u}\nФото, видео и анимация. Загружайте только разрешённые материалы. Фото передаётся Replicate.')
-
-def diagnose_user(u):
+@app.post('/api/gen')
+def sync_gen():
+    d=request.get_json(silent=True) or {}
+    kind=d.get('kind')
+    if kind not in MODELS:
+        return jsonify(error='Неизвестный режим.'),400
+    inp=inputs(d)
+    jid=reserve(g.uid,kind,'sync'+secrets.token_hex(6))
     try:
-        send(u,diag())
-    except Exception:
-        print('Не удалось отправить диагностику',flush=True)
+        pid=submit(kind,inp)
+        with db() as c:
+            c.execute('UPDATE jobs SET pid=? WHERE id=?',(pid,jid))
+        t0=time.time()
+        while time.time()-t0<50:
+            state,val=fetch(pid)
+            if state=='url':
+                finish(jid,url=val)
+                return jsonify(url=val,job_id=jid)
+            if state=='error':
+                finish(jid,error=val)
+                return jsonify(error=val),502
+            time.sleep(2)
+        return jsonify(job_id=jid,pending=True)
+    except Problem as e:
+        finish(jid,error=str(e))
+        return jsonify(error=str(e)),400
+    except Exception as e:
+        finish(jid,error=str(e)[:200])
+        return jsonify(error=str(e)[:200]),502
+
+@app.get('/diag')
+def diag():
+    out={'web':'ok','build':'GenBot-R2','public_url':URL,'admins':sorted(ADMINS)}
+    if not KEY:
+        out['replicate']='REPLICATE_TOKEN missing'
+        return jsonify(out)
+    try:
+        acc=call_r8('/account')
+        out['replicate']=acc.get('username') or 'ok'
+    except Exception as e:
+        out['replicate']=str(e)[:200]
+    return jsonify(out)
+
+def tg(method,**data):
+    if not TOKEN:
+        return {}
+    try:
+        return requests.post('https://api.telegram.org/bot'+TOKEN+'/'+method,json=data,timeout=40).json()
+    except Exception as e:
+        print('tg err',e,flush=True)
+        return {}
+
+def reply(chat,text,kb=None):
+    body={'chat_id':chat,'text':text,'parse_mode':'HTML','disable_web_page_preview':True}
+    if kb:
+        body['reply_markup']=kb
+    return tg('sendMessage',**body)
+
+def keyboard():
+    return {'inline_keyboard':[[{'text':'Открыть студию','web_app':{'url':URL+'/?uid=0'}}]]}
+
+def webapp_kb(uid):
+    return {'inline_keyboard':[[{'text':'Студия 🎬','web_app':{'url':URL}}]]}
 
 def poll():
     offset=0
-    ready=False
     while True:
         try:
-            if not ready:
-                me=tg('getMe')
-                print('Telegram @'+me['username'],flush=True)
-                tg('deleteWebhook',drop_pending_updates=False)
-                ready=True
+            r=requests.get('https://api.telegram.org/bot'+TOKEN+'/getUpdates',
+                           params={'offset':offset,'timeout':25},timeout=40).json()
+            for u in r.get('result',[]):
+                offset=u['update_id']+1
                 try:
-                    tg('setChatMenuButton',menu_button=dict(type='web_app',text='Студия',web_app={'url':URL+'/'}))
-                except Exception:
-                    print('Проверьте Menu Button в BotFather',flush=True)
-            for upd in tg('getUpdates',offset=offset,timeout=25,allowed_updates=['message','callback_query','pre_checkout_query']):
-                try:
-                    handle(upd)
+                    handle(u)
                 except Exception as e:
-                    print('Update',upd['update_id'],str(e) if isinstance(e,Problem) else type(e).__name__,flush=True)
-                    if 'successful_payment' in upd.get('message',{}) and isinstance(e,sqlite3.Error):
-                        raise
-                offset=upd['update_id']+1
+                    print('upd err',e,flush=True)
         except Exception as e:
-            print(str(e) if isinstance(e,Problem) else type(e).__name__,flush=True)
-            time.sleep(5)
+            print('poll err',e,flush=True)
+            time.sleep(3)
 
-@app.get('/')
-@app.get('/studio')
-def studio():
-    return """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>GenBot</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+def handle(u):
+    cb=u.get('callback_query')
+    m=u.get('message')
+    if cb:
+        uid=cb['from']['id']
+        tg('answerCallbackQuery',callback_query_id=cb['id'])
+        data=cb.get('data','')
+        if data=='more':
+            with db() as c:
+                add=balance(c,uid)
+            reply(uid,'Баланс: '+str(add)+' генераций.')
+        elif data=='last':
+            with db() as c:
+                r=c.execute('SELECT url,error FROM jobs WHERE uid=? ORDER BY created DESC LIMIT 1',(uid,)).fetchone()
+            if not r:
+                reply(uid,'Пока нет заданий.')
+            elif r['url']:
+                reply(uid,'Готово: '+r['url'])
+            elif r['error']:
+                reply(uid,'Ошибка: '+r['error'])
+            else:
+                reply(uid,'Ещё генерируется…')
+        return
+    if not m:
+        return
+    uid=m['chat']['id']
+    t=(m.get('text') or '').strip()
+    if t.startswith('/start'):
+        with db() as c:
+            b=balance(c,uid)
+        tag=' [ADMIN]' if uid in ADMINS else ''
+        reply(uid,'GenBot'+tag+'\nБаланс: '+('∞' if uid in ADMINS else str(b))+
+              '\n\nРежимы: фото, видео, оживить, раздеть — всё в студии.',webapp_kb(uid))
+    elif t.startswith('/balance'):
+        with db() as c:
+            b=balance(c,uid)
+        reply(uid,'Баланс: '+('∞' if uid in ADMINS else str(b)),webapp_kb(uid))
+    elif t.startswith('/admin'):
+        if uid not in ADMINS:
+            reply(uid,'Нет доступа.')
+            return
+        p=t.split()
+        if len(p)>=3 and p[1]=='add':
+            arg=p[2]
+            if ':' in arg:
+                target,n=arg.split(':',1)
+            else:
+                target,n=arg,'100'
+            with db() as c:
+                c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',(int(target),FREE))
+                c.execute('UPDATE users SET gens=gens+? WHERE uid=?',(int(n),int(target)))
+                b=balance(c,int(target))
+            reply(uid,'Начислено '+n+' → '+target+'. Баланс: '+str(b))
+        elif len(p)>=2 and p[1]=='stats':
+            with db() as c:
+                cnt=c.execute('SELECT count(*),coalesce(sum(gens),0) FROM users').fetchone()
+            reply(uid,'Пользователей: '+str(cnt[0])+', генераций на балансах: '+str(cnt[1]))
+        else:
+            reply(uid,'Команды: /admin add <uid>:<n>, /admin stats')
+    else:
+        reply(uid,'Откройте студию кнопкой ниже.',webapp_kb(uid))
+
+INDEX_HTML = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>GenBot</title>
 <style>
-*{box-sizing:border-box}body{background:#101419;color:#f6f6fa;font:16px system-ui;max-width:580px;margin:auto;padding:22px 16px 60px}header,nav{display:flex;align-items:center;justify-content:space-between;gap:6px}h1{letter-spacing:-1px;margin:0;font-size:26px}h1 span{color:#adf4cf}nav{margin:26px 0 16px}button,textarea,input,select{font:inherit;background:#202830;color:inherit;border:1px solid #36414b;border-radius:13px;padding:12px;max-width:100%}nav button{flex:1;font-size:14px;padding:12px 3px}button{cursor:pointer}button:disabled{opacity:.55}.on,#go{background:#adf4cf;color:#102319;font-weight:650}textarea,select,input,video,img,main button{width:100%;margin:6px 0}textarea{resize:vertical}video,img{border-radius:14px;max-height:58vh;object-fit:contain}small,p{color:#b4c1ce;line-height:1.5}#msg,a{color:#adf4cf}#go{padding:16px;margin-top:16px}#msg{overflow-wrap:anywhere}a{display:block;margin:10px 0}
-</style></head><body><header><h1>Gen<span>Bot</span></h1><button id="bal">Баланс</button></header>
-<nav><button class="on">Фото</button><button>Видео</button><button>Оживить</button></nav>
-<main><div id="words"><textarea id="p" rows="5" maxlength="900" placeholder="Например: маяк на скале, утренний туман, мягкий свет"></textarea></div>
-<select id="ratio"><option>1:1</option><option>16:9</option><option>9:16</option></select>
-<div hidden id="anim"><input type="file" id="file" accept="image/*"><select id="move"><option value="zoom">Приближение</option><option value="pan">Панорама</option><option value="still">Лёгкое движение</option></select><p>Загружайте только фото, на которые у вас есть права и согласие изображённых людей. Фото передаётся Replicate.</p></div>
-<small id="model">FLUX Schnell · изображение</small>
-<button id="go" disabled>Создать · 1 генерация</button>
-<p id="msg" role="status"></p><div id="out"></div>
-<button id="last">Последнее задание</button><button hidden id="buy"></button>
-<small>Ссылки временные. Скачайте результат сразу после генерации.</small></main>
+:root{--bg:#0d0f14;--card:#171b25;--line:#252b3a;--txt:#e9ecf4;--dim:#8b93a7;--acc:#5b7cff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:-apple-system,Roboto,sans-serif;padding:14px 14px 92px}
+h1{font-size:17px;margin:0 0 10px}
+.bal{display:inline-block;background:var(--acc);border-radius:999px;padding:6px 12px;font-size:13px;font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-top:14px}
+label{font-size:12px;color:var(--dim);display:block;margin:8px 0 4px}
+textarea{width:100%;min-height:100px;background:#0f131c;color:var(--txt);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:15px;resize:vertical}
+select,input[type=file],input[type=number]{width:100%;background:#0f131c;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:14px}
+.row{display:flex;gap:8px}
+.row>div{flex:1}
+.gen{width:100%;margin-top:14px;background:var(--acc);color:#fff;border:0;border-radius:14px;padding:16px;font-size:16px;font-weight:700}
+.gen:disabled{opacity:.5}
+video,img.out{width:100%;border-radius:14px;margin-top:12px;background:#000}
+.status{font-size:13px;color:var(--dim);margin-top:10px;text-align:center}
+.err{color:#ff6b6b}
+nav{position:fixed;left:0;right:0;bottom:0;background:#0d0f14;border-top:1px solid var(--line);padding:8px 10px;display:flex;gap:6px}
+nav button{flex:1;background:#171b25;border:1px solid var(--line);color:var(--txt);border-radius:12px;padding:10px 6px;font-size:12px;font-weight:600}
+nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+</style></head><body>
+<h1>GenBot · <span class="bal" id="bal">…</span></h1>
+<div class="card">
+  <label>Промпт</label>
+  <textarea id="prompt" placeholder="опишите сцену подробно"></textarea>
+  <div class="row">
+    <div><label>Размер / формат</label><select id="res">
+      <option value="768x1024">768×1024 · 3:4</option>
+      <option value="1024x768">1024×768 · 4:3</option>
+      <option value="768x768">768×768 · 1:1</option>
+      <option value="720x1280">720×1280 · 9:16</option>
+      <option value="1280x720">1280×720 · 16:9</option>
+    </select></div>
+    <div><label>Движение камеры</label><select id="move">
+      <option value="slow">Медленный наезд</option>
+      <option value="pan">Панорама</option>
+      <option value="still">Почти статично</option>
+    </select></div>
+  </div>
+  <div class="row">
+    <div id="stepWrap"><label>Шаг раздевания</label><select id="step">
+      <option value="slow">Медленно</option>
+      <option value="top">Верх</option>
+      <option value="full">Полностью</option>
+    </select></div>
+  </div>
+  <label>Фото (JPEG)</label>
+  <input id="image" type="file" accept="image/jpeg">
+  <button class="gen" id="go">Сгенерировать</button>
+  <div class="status" id="status"></div>
+  <div id="out"></div>
+</div>
+<nav>
+  <button data-kind="photo" class="on">Фото</button>
+  <button data-kind="video">Видео</button>
+  <button data-kind="undress">Раздеть</button>
+  <button id="last">Последнее</button>
+</nav>
 <script>
-const $=id=>document.getElementById(id), t=window.Telegram?.WebApp, say=s=>$('msg').textContent=s;
-t?.ready(); t?.expand();let mode=0,timer,busy=false;
-async function api(path,data){
- if(!t?.initData)throw Error('Откройте студию через /start в @paygen1bot.');
- const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{'X-Telegram-Init-Data':t.initData,'Content-Type':'application/json'},body:JSON.stringify(data)});
- const j=await r.json().catch(()=>({error:'Ошибка сервера '+r.status}));if(!r.ok)throw Error(j.error||'Ошибка запроса');return j;
+var tg = window.Telegram && window.Telegram.WebApp;
+var kind = 'photo';
+var busy = false;
+function initData(){ return tg && tg.initData ? tg.initData : ''; }
+function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({'X-Telegram-Init-Data': initData()}, opts.headers||{});
+  return fetch(path, opts).then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||('HTTP '+r.status)); return j; }); });
 }
-async function balance(show=false){const j=await api('balance');$('bal').textContent='Баланс: '+(j.admin?'∞':j.gens);$('buy').hidden=!j.price||j.admin;$('buy').textContent=`Купить ${j.pack} за ${j.price} ⭐`;if(show)alert($('bal').textContent);$('go').disabled=busy}
-const fail=e=>say(e.message||'Проверьте соединение');
-$('bal').onclick=()=>balance(true).catch(fail);
-$('buy').onclick=async()=>{try{const j=await api('pay',{});t.openInvoice(j.url,s=>{if(s==='paid')setTimeout(()=>balance(true).catch(fail),1800)})}catch(e){fail(e)}};
-document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{mode=i;document.querySelector('.on').classList.remove('on');b.classList.add('on');$('words').hidden=i===2;$('anim').hidden=i!==2;$('ratio').hidden=i!==0;$('model').textContent=i?'Hailuo 02 · 6 секунд · 768p':'FLUX Schnell · изображение'});
-async function photo(){const f=$('file').files[0];if(!f||f.size>15000000)throw Error('Выберите фото до 15 МБ.');const im=new Image(),url=URL.createObjectURL(f);try{im.src=url;await im.decode();const k=Math.min(1,1280/Math.max(im.naturalWidth,im.naturalHeight)),c=document.createElement('canvas');c.width=Math.round(im.naturalWidth*k);c.height=Math.round(im.naturalHeight*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.86)}finally{URL.revokeObjectURL(url)}}
-function lock(v){busy=v;$('go').disabled=v;$('last').disabled=v}
-async function watch(id='',tries=0){clearTimeout(timer);lock(true);try{
- const j=await api('gen/status?job_id='+encodeURIComponent(id));
- if(!j.error&&!j.url){say('Генерация идёт. Можно закрыть студию.');timer=setTimeout(()=>watch(j.id),4000);return}
- $('out').replaceChildren();say(j.error?j.error+' Баланс не списан.':'Готово');
- if(j.url){const m=document.createElement(j.kind==='photo'?'img':'video');m.controls=true;m.playsInline=true;m.src=j.url;const a=document.createElement('a');a.href=j.url;a.target='_blank';a.rel='noopener';a.textContent='Открыть оригинал ↗';$('out').append(m,a)}
- }catch(e){if(id&&tries<3){timer=setTimeout(()=>watch(id,tries+1),5000);return}fail(e)}lock(false);balance().catch(fail)}
-$('last').onclick=()=>watch();
-$('go').onclick=async()=>{if(busy)return;lock(true);$('out').replaceChildren();say('Запуск…');try{
- const d={nonce:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''),kind:mode?'video':'photo',ratio:$('ratio').value,move:$('move').value,prompt:$('p').value};if(mode===2)d.image=await photo();const r=await api('gen/start',d);watch(r.job_id)
- }catch(e){lock(false);fail(e)}};
-balance().catch(fail);
+var goBtn = document.getElementById('go'), st = document.getElementById('status'), out = document.getElementById('out');
+function setKind(k){
+  kind = k;
+  document.querySelectorAll('nav button[data-kind]').forEach(function(b){
+    b.classList.toggle('on', b.getAttribute('data-kind')===kind);
+  });
+  document.getElementById('stepWrap').style.display = kind==='undress' ? '' : 'none';
+  goBtn.textContent = kind==='photo' ? 'Сгенерировать фото' : (kind==='undress' ? 'Раздеть' : 'Оживить');
+}
+document.querySelectorAll('nav button[data-kind]').forEach(function(b){
+  b.onclick = function(){ setKind(b.getAttribute('data-kind')); };
+});
+function load(){
+  return api('/api/balance').then(function(j){
+    document.getElementById('bal').textContent = j.admin ? '∞' : j.gens + ' генераций';
+  }).catch(function(e){ st.innerHTML = '<span class="err">' + e.message + '</span>'; });
+}
+function toDataURL(f){
+  return new Promise(function(res, rej){
+    var rd = new FileReader();
+    rd.onload = function(){ res(rd.result); };
+    rd.onerror = function(){ rej(new Error('read failed')); };
+    rd.readAsDataURL(f);
+  });
+}
+function show(url){
+  var isImg = /\.(png|jpg|jpeg|webp)/i.test(url);
+  out.innerHTML = isImg
+    ? '<img class="out" src="' + url + '">'
+    : '<video controls autoplay playsinline src="' + url + '"></video>';
+}
+function pollJob(jid){
+  var t = setInterval(function(){
+    api('/api/gen/status?job_id=' + encodeURIComponent(jid)).then(function(s){
+      if (s.url) {
+        clearInterval(t); busy = false; goBtn.disabled = false;
+        show(s.url); st.textContent = 'Готово'; load();
+      } else if (s.error) {
+        clearInterval(t); busy = false; goBtn.disabled = false;
+        st.innerHTML = '<span class="err">' + s.error + '</span>'; load();
+      }
+    }).catch(function(e){
+      clearInterval(t); busy = false; goBtn.disabled = false;
+      st.innerHTML = '<span class="err">' + e.message + '</span>';
+    });
+  }, 3000);
+}
+goBtn.onclick = function(){
+  if (busy) return;
+  var prompt = document.getElementById('prompt').value.trim();
+  var wh = document.getElementById('res').value.split('x');
+  var f = document.getElementById('image').files[0];
+  var prep = f ? toDataURL(f) : Promise.resolve(null);
+  prep.then(function(image){
+    if (kind!=='photo' && !image) throw new Error('Прикрепите фото (JPEG).');
+    busy = true; goBtn.disabled = true; st.textContent = 'Запуск…'; out.innerHTML = '';
+    return api('/api/gen/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({kind:kind, prompt:prompt, w:+wh[0], h:+wh[1], image:image,
+        move:document.getElementById('move').value, step:document.getElementById('step').value,
+        nonce:(window.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/[^a-f0-9]/g,'') : String(Date.now()))})});
+  }).then(function(j){
+    st.textContent = 'Генерирую… 1–3 минуты';
+    pollJob(j.job_id);
+  }).catch(function(e){
+    busy = false; goBtn.disabled = false;
+    st.innerHTML = '<span class="err">' + e.message + '</span>';
+  });
+};
+document.getElementById('last').onclick = function(){
+  api('/api/gen/status').then(function(s){
+    if (s.url) { show(s.url); st.textContent = 'Готово'; }
+    else if (s.error) st.innerHTML = '<span class="err">' + s.error + '</span>';
+    else if (busy) st.textContent = 'Ещё генерируется…';
+    else st.textContent = 'Готовых заданий нет.';
+  }).catch(function(e){ st.innerHTML = '<span class="err">' + e.message + '</span>'; });
+};
+if (tg && tg.ready) { tg.ready(); }
+setKind('photo');
+load();
 </script></body></html>"""
 
+@app.get('/')
+def index():
+    return INDEX_HTML, 200, {'Content-Type':'text/html; charset=utf-8'}
+
 if __name__=='__main__':
-    port=int(env('PORT','8080'))
-    print('GenBot-R1 | web',port,'|',URL,flush=True)
-    if not re.fullmatch('[0-9]+:[A-Za-z0-9_-]+',TOKEN):
-        print('BOT_TOKEN отсутствует или неверен. Запущен только веб-сервер.',flush=True)
-    else:
+    print('GenBot R2 start, port', int(env('PORT','8080')), flush=True)
+    if TOKEN:
         threading.Thread(target=poll,daemon=True).start()
-        threading.Thread(target=monitor,daemon=True).start()
-    if not KEY:
-        print('Не задан REPLICATE_TOKEN',flush=True)
-    try:
-        from waitress import serve
-    except ImportError:
-        app.run(host='0.0.0.0',port=port,threaded=True,use_reloader=False,debug=False)
-    else:
-        serve(app,host='0.0.0.0',port=port,threads=8,max_request_body_size=4100000)
+    threading.Thread(target=watch,daemon=True).start()
+    app.run(host='0.0.0.0',port=int(env('PORT','8080')),threaded=True)
