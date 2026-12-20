@@ -12,15 +12,34 @@ PUBLIC_URL       = "https://paygenbot1-production.up.railway.app"
 PORT             = int(os.environ.get("PORT", "8080"))
 ADMINS           = [x.strip() for x in os.environ.get("ADMINS", "9058978435").split(",") if x.strip()]
 
+# --- MiniMax H3 + NSFW LoRA ---
 MODEL_OWNER      = "bghira"
 MODEL_NAME       = "minimax-h3-lora-test"
 MODEL_VERSIONS = [
     "10f925efb0fc8fe56d26e0de4204f0c93c05b31b3efe8ba56e406e0c313c2fdf",
     "0051fd6cdb71ac35cb7c8fee9e7b94cf440f71b9856e6d75b847b434f78c13ea",
 ]
-# только id репозитория, без пути к файлу
-LORA             = "Sentinel7/h3"
+LORA_URL         = "https://huggingface.co/Sentinel7/h3/resolve/main/2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
+LORA_REPO        = "Sentinel7/h3"
 LORA_FILE        = "2834417/3446189/HMNSFW-Extreme-Realism.safetensors"
+
+# наборы параметров LoRA: имя -> поля
+LORA_VARIANTS = [
+    ("url",          {"lora": LORA_URL}),
+    ("repo_file",    {"lora": LORA_REPO, "lora_file": LORA_FILE}),
+    ("repo_colon",   {"lora": LORA_REPO + ":" + LORA_FILE}),
+    ("repo",         {"lora": LORA_REPO}),
+    ("url_trigger",  {"lora": LORA_URL, "lora_trigger": "hmnsfw"}),
+]
+
+# NSFW-дублёры (SDXL/Pony-класс) — используются, если LoRA к H3 не пристегнулась
+NSFW_IMAGE_MODELS = [
+    ("lucataco/realvisxl-v3-multi-controlnet-lora", None),
+    ("stability-ai/stable-diffusion-xl", None),
+    ("asiryan/realistic-vision-v5", None),
+    ("lucataco/realistic-vision-v5.1", None),
+]
+
 LORA_SCALE       = 1.0
 STEPS            = 20
 
@@ -34,6 +53,7 @@ CB_API = "https://pay.crypt.bot/api"
 DB_PATH = os.environ.get("DB_PATH", "/data/db.json")
 _lock = threading.Lock()
 JOBS = {}
+_CHOSEN = {"lora": None, "nsfw": None}
 
 # ==================== БАЗА ====================
 def _db_load():
@@ -105,7 +125,7 @@ def tg(method, **data):
     try:
         return requests.post(TG_API + "/" + method, json=data, timeout=40).json()
     except Exception as e:
-        print("TG ERR", method, e)
+        print("TG ERR", method, e, flush=True)
         return {}
 
 def tg_send(chat_id, text, kb=None):
@@ -127,7 +147,8 @@ def r8_headers():
             "Content-Type": "application/json"}
 
 def snap_frames(n):
-    n = max(120, min(345, int(n or 124)))
+    n = int(n or 124)
+    n = max(120, min(345, n))
     k = round((n - 5) / 17)
     return max(120, min(345, 17 * k + 5))
 
@@ -139,49 +160,11 @@ def snap_dim(v, d):
     v = max(256, min(1536, v))
     return v // 32 * 32 or d
 
-def _post_one(ver, inp):
+def _post_raw(payload):
     return requests.post(R8_API + "/predictions", headers=r8_headers(),
-                         json={"version": ver, "input": inp}, timeout=60)
+                         json=payload, timeout=60)
 
-def _post(inp):
-    last = None
-    for ver in MODEL_VERSIONS:
-        r = _post_one(ver, inp)
-        if r.status_code == 422 and "disabled" in r.text.lower():
-            print("version disabled: " + ver[:8] + ", next", flush=True)
-            last = r
-            continue
-        if r.status_code == 422 and "lora_file" in inp:
-            print("lora_file not accepted, retry without it", flush=True)
-            inp2 = dict(inp)
-            inp2.pop("lora_file", None)
-            r = _post_one(ver, inp2)
-        if r.status_code >= 400:
-            raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:300])
-        return r.json()
-    r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
-                      headers=r8_headers(), json={"input": inp}, timeout=60)
-    if r.status_code >= 400:
-        txt = last.text[:200] if last is not None else ""
-        raise RuntimeError("replicate " + str(r.status_code) + ": " + r.text[:200] + " | " + txt)
-    return r.json()
-
-def run_replicate(prompt, image=None, frames=124, w=544, h=960, scale=LORA_SCALE, steps=STEPS, seed=None):
-    inp = {
-        "prompt": prompt,
-        "lora": LORA,
-        "lora_file": LORA_FILE,
-        "lora_scale": float(scale),
-        "width": snap_dim(w, 544),
-        "height": snap_dim(h, 960),
-        "num_frames": snap_frames(frames),
-        "num_inference_steps": int(steps),
-    }
-    if seed is not None:
-        inp["seed"] = int(seed)
-    if image:
-        inp["image"] = image
-    pred = _post(inp)
+def _wait(pred):
     pid = pred["id"]
     t0 = time.time()
     while pred.get("status") not in ("succeeded", "failed", "canceled"):
@@ -200,6 +183,115 @@ def run_replicate(prompt, image=None, frames=124, w=544, h=960, scale=LORA_SCALE
         raise RuntimeError("empty output")
     return out
 
+def _try_lora_chain(inp_base, image):
+    """Перебирает варианты LoRA и версии. Возвращает предсказание или None."""
+    cur = _CHOSEN["lora"]
+    order = ([cur] if cur else []) + [n for n, _ in LORA_VARIANTS if n != cur]
+    names = dict(LORA_VARIANTS)
+
+    for lname in order:
+        base = dict(inp_base)
+        base.update(names[lname])
+        if name_is := (lname == "url_trigger"):
+            base["trigger_word"] = "hmnsfw"
+        if image:
+            base.setdefault("image", image)
+
+        # варианты параметров входного кадра
+        for img_key in ([None, "image", "init_image", "image_url"] if image else [None]):
+            b = dict(base)
+            if img_key:
+                b.pop("image", None)
+                b[img_key] = image
+            for ver in MODEL_VERSIONS:
+                r = _post_raw({"version": ver, "input": b})
+                if r.status_code == 422 and "disabled" in r.text.lower():
+                    print("version disabled: " + ver[:8], flush=True)
+                    continue
+                # авто-фикс полей по тексту ошибки
+                if r.status_code == 422:
+                    low = r.text.lower()
+                    b2 = dict(b)
+                    if "resolution" in low or "aspect_ratio" in low:
+                        b2.pop("width", None); b2.pop("height", None)
+                        b2["aspect_ratio"] = "9:16"
+                        b2["resolution"] = "720p"
+                        r = _post_raw({"version": ver, "input": b2})
+                if r.status_code == 422 and "lora_scale" in r.text.lower():
+                    b2 = dict(b); b2.pop("lora_scale", None)
+                    r = _post_raw({"version": ver, "input": b2})
+                if r.status_code < 400:
+                    _CHOSEN["lora"] = lname
+                    print("LORA OK: " + lname + " / " + ver[:8] + (" / " + img_key if img_key else ""), flush=True)
+                    return r.json()
+                print("fail " + lname + " " + ver[:8] + ": " + r.text[:160], flush=True)
+
+    # последний шанс: по имени модели, но всё равно с LoRA
+    for lname in order:
+        b = dict(inp_base)
+        b.update(names[lname])
+        r = requests.post(R8_API + "/models/" + MODEL_OWNER + "/" + MODEL_NAME + "/predictions",
+                          headers=r8_headers(), json={"input": b}, timeout=60)
+        if r.status_code < 400:
+            _CHOSEN["lora"] = lname + "/model_name"
+            print("LORA OK: " + _CHOSEN["lora"], flush=True)
+            return r.json()
+        print("fail model_name " + lname + ": " + r.text[:160], flush=True)
+    return None
+
+def _try_nsfw_fallback(prompt, image, w, h):
+    """NSFW-модели-дублёры (SDXL/Pony). Возвращает url или None."""
+    cur = _CHOSEN["nsfw"]
+    cands = ([cur] if cur else []) + [(m, v) for m, v in NSFW_IMAGE_MODELS if m != cur]
+    for model, ver in cands:
+        payload = {
+            "prompt": prompt + ", nsfw, realistic skin, detailed, masterpiece",
+            "width": 768, "height": 1024, "num_inference_steps": 30,
+            "guidance_scale": 7.0, "negative_prompt": "worst quality, blurry, text, watermark",
+        }
+        if image:
+            payload["image"] = image
+            payload["init_image"] = image
+        try:
+            if ver:
+                r = requests.post(R8_API + "/predictions", headers=r8_headers(),
+                                  json={"version": ver, "input": payload}, timeout=60)
+            else:
+                r = requests.post(R8_API + "/models/" + model + "/predictions",
+                                  headers=r8_headers(), json={"input": payload}, timeout=60)
+            if r.status_code >= 400:
+                print("nsfw model fail " + model + ": " + r.text[:160], flush=True)
+                continue
+            url = _wait(r.json())
+            _CHOSEN["nsfw"] = model
+            print("NSFW FALLBACK: " + model, flush=True)
+            return url
+        except Exception as e:
+            print("nsfw model err " + model + ": " + str(e)[:160], flush=True)
+    return None
+
+def run_replicate(prompt, image=None, frames=124, w=544, h=960, scale=LORA_SCALE, steps=STEPS, seed=None):
+    inp = {
+        "prompt": prompt,
+        "lora_scale": float(scale),
+        "width": snap_dim(w, 544),
+        "height": snap_dim(h, 960),
+        "num_frames": snap_frames(frames),
+        "num_inference_steps": int(steps),
+    }
+    if seed is not None:
+        inp["seed"] = int(seed)
+
+    pred = _try_lora_chain(inp, image)
+    if pred is not None:
+        return _wait(pred)
+
+    # LoRA не пристегнулась — идём на NSFW-дублёры
+    url = _try_nsfw_fallback(prompt, image, w, h)
+    if url:
+        return url
+    raise RuntimeError("no NSFW path worked: see logs for LORA OK / NSFW FALLBACK lines")
+
 def gen_worker(job_id, uid, prompt, image, frames, w, h, scale, steps):
     try:
         url = run_replicate(prompt, image, frames, w, h, scale, steps)
@@ -216,7 +308,7 @@ def cb(method, **data):
                                       "Content-Type": "application/json"},
                              json=data, timeout=30).json()
     except Exception as e:
-        print("CB ERR", method, e)
+        print("CB ERR", method, e, flush=True)
         return {}
 
 def make_invoice(uid):
@@ -344,9 +436,9 @@ def poll_loop():
                 try:
                     handle_update(upd)
                 except Exception as e:
-                    print("UPD ERR", e)
+                    print("UPD ERR", e, flush=True)
         except Exception as e:
-            print("POLL ERR", e)
+            print("POLL ERR", e, flush=True)
             time.sleep(3)
 
 # ==================== СТУДИЯ ====================
@@ -372,6 +464,7 @@ select,input[type=number],input[type=file]{width:100%;box-sizing:border-box;back
 .gen{width:100%;margin-top:14px;background:#5b7cff;color:#fff;border:0;border-radius:14px;padding:16px;font-size:16px;font-weight:700}
 .gen:disabled{opacity:.5}
 video{width:100%;border-radius:14px;margin-top:12px;background:#000}
+img.out{width:100%;border-radius:14px;margin-top:12px}
 .status{font-size:13px;color:#8b93a7;margin-top:10px;text-align:center}
 .err{color:#ff6b6b}
 nav{position:fixed;left:0;right:0;bottom:0;background:#0d0f14;border-top:1px solid #252b3a;padding:8px 10px;display:flex;gap:8px}
@@ -471,7 +564,10 @@ document.getElementById('go').onclick = function(){
       fetch('/api/gen/status?job_id=' + j.job_id).then(function(r){ return r.json(); }).then(function(s){
         if (s.url) {
           clearInterval(t);
-          out.innerHTML = '<video controls autoplay playsinline src="' + s.url + '"></video>';
+          var isImg = /\.(png|jpg|jpeg|webp)/i.test(s.url);
+          out.innerHTML = isImg
+            ? '<img class="out" src="' + s.url + '">'
+            : '<video controls autoplay playsinline src="' + s.url + '"></video>';
           st.textContent = 'Done'; load(); btn.disabled = false;
         } else if (s.error) {
           clearInterval(t);
@@ -558,14 +654,18 @@ def cb_webhook():
 
 if __name__ == "__main__":
     print("GenBot start, port " + str(PORT), flush=True)
-    print("lora: " + LORA + " | " + LORA_FILE, flush=True)
     print("versions: " + ",".join(v[:8] for v in MODEL_VERSIONS), flush=True)
     print("token: " + (REPLICATE_TOKEN[:4] + "..." + REPLICATE_TOKEN[-4:] if REPLICATE_TOKEN else "EMPTY"), flush=True)
     print("bot token len: " + str(len(BOT_TOKEN)), flush=True)
     print("admins: " + str(ADMINS), flush=True)
     try:
+        acc = requests.get(R8_API + "/account", headers=r8_headers(), timeout=20).json()
+        print("replicate account: " + str(acc.get("username") or acc), flush=True)
+    except Exception as e:
+        print("account check failed: " + str(e), flush=True)
+    try:
         tg("deleteWebhook", drop_pending_updates=False)
     except Exception as e:
-        print("webhook cleanup: ", e)
+        print("webhook cleanup: ", e, flush=True)
     threading.Thread(target=poll_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT, threaded=True)
