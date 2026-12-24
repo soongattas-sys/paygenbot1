@@ -2,9 +2,11 @@
 Railway Variables: BOT_TOKEN, REPLICATE_TOKEN, PUBLIC_URL, ADMINS.
 FREE_GENS=3, PACK_GENS=100. Продажи отключены до задания PRICE_STARS.
 Не храните ключи в GitHub. Проверка без запуска генерации: /diag.
+Подписка NU: только админ выдаёт через /nu add <uid>; вкладка «Раздеть»
+видна только подписчикам (или админам), остальным о ней не сообщается.
 """
 import os, re, json, time, threading, sqlite3, hmac, base64, secrets
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 from pathlib import Path
 from contextlib import contextmanager, closing
 import requests
@@ -42,6 +44,7 @@ def db():
 with db() as c:
     c.execute('CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, gens INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY)')
+    c.execute('CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, plan TEXT NOT NULL, since REAL NOT NULL)')
     if c.execute("INSERT OR IGNORE INTO events VALUES('migration')").rowcount and LEGACY!=DB and LEGACY.exists():
         for k,v in json.loads(LEGACY.read_text(encoding='utf8'))['users'].items():
             if k.isdecimal() and int(k)>0:
@@ -50,6 +53,15 @@ with db() as c:
 def balance(c,u):
     c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',(u,FREE))
     return c.execute('SELECT gens FROM users WHERE uid=?',(u,)).fetchone()[0]
+
+def subs(c):
+    return c.execute('SELECT uid,plan,since FROM subs ORDER BY since').fetchall()
+
+def nu(c,u):
+    if u in ADMINS:
+        return True
+    r=c.execute("SELECT 1 FROM subs WHERE uid=? AND plan='NU'",(u,)).fetchone()
+    return bool(r)
 
 def _verify_init_data(raw):
     if not raw or not TOKEN:
@@ -99,7 +111,8 @@ def health():
 @app.get('/api/balance')
 def account():
     with db() as c:
-        return jsonify(gens=balance(c,g.uid),admin=g.uid in ADMINS,price=PRICE,pack=PACK)
+        return jsonify(gens=balance(c,g.uid),admin=g.uid in ADMINS,
+                       nu=nu(c,g.uid),price=PRICE,pack=PACK)
 
 with db() as c:
     c.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,uid INTEGER,kind TEXT,cost INTEGER,created REAL,pid TEXT,url TEXT,error TEXT)')
@@ -156,11 +169,14 @@ def status():
     jid=request.args.get('job_id','')
     with db() as c:
         r=c.execute("SELECT id,kind,url,error,created FROM jobs WHERE uid=? AND (?='' OR id=?) ORDER BY created DESC LIMIT 1",(g.uid,jid,jid)).fetchone()
+        if r and r['kind']=='undress' and not nu(c,g.uid):
+            r=None
     if not r:
         return jsonify(error='Задание не найдено.'),404
-    return jsonify(dict(r))
+    d=dict(r)
+    return jsonify(d)
 
-def _jpeg_check(data):
+def _jpeg_raw(data):
     if not isinstance(data,str) or not data.startswith('data:image/jpeg;base64,'):
         raise Problem('Загрузите фото (JPEG).')
     try:
@@ -173,13 +189,27 @@ def _jpeg_check(data):
         raise Problem('Фото больше 2.5 МБ.')
     return raw
 
-def inputs(d):
+def upload_image(data):
+    if not KEY:
+        raise Problem('REPLICATE_TOKEN не задан в Railway.')
+    raw=_jpeg_raw(data)
+    r=requests.post(API+'/files',headers={'Authorization':'Bearer '+KEY},
+                    files={'content':('input.jpg',raw,'image/jpeg')},timeout=90)
+    if r.status_code>=400:
+        raise Problem('Не удалось загрузить фото: '+r.text[:180])
+    j=r.json()
+    url=(j.get('urls') or {}).get('get')
+    if not url:
+        raise Problem('Replicate не вернул ссылку на фото.')
+    return url
+
+def inputs(d,uid):
     kind=d.get('kind')
     if kind not in MODELS:
         raise Problem('Неизвестный режим.')
+    if kind=='undress' and not _has_nu(uid):
+        raise Problem('Недоступно.')
     prompt=' '.join(str(d.get('prompt','')).split())[:1200]
-    if kind in ('video','undress') and not prompt:
-        raise Problem('Впишите промпт.')
     if kind=='photo':
         if not prompt:
             raise Problem('Впишите промпт.')
@@ -188,7 +218,7 @@ def inputs(d):
         return {'prompt':prompt+' , high detail','width':w,'height':h,'num_outputs':1}
     img=d.get('image')
     if img is not None:
-        _jpeg_check(img)
+        _jpeg_raw(img)
     if kind=='video' and not img:
         raise Problem('Прикрепите фото.')
     move=MOVES.get(d.get('move'),MOVES['slow'])
@@ -196,13 +226,18 @@ def inputs(d):
         if not img:
             raise Problem('Прикрепите фото.')
         step=UNDRESS.get(d.get('step'),UNDRESS['slow'])
-        text=(step+', '+move+', natural motion, no text, no watermark')
-        return {'prompt':text,'prompt_optimizer':False,'duration':6,'resolution':'768p','first_frame_image':img}
-    text=prompt+' , '+move
-    out={'prompt':text,'prompt_optimizer':False,'duration':6,'resolution':'768p'}
+        return {'prompt':step+', '+move+', natural motion, no text, no watermark',
+                'duration':6,'resolution':'768p','first_frame_image':upload_image(img)}
+    if not prompt:
+        raise Problem('Впишите промпт.')
+    out={'prompt':prompt+' , '+move,'duration':6,'resolution':'768p'}
     if img:
-        out['first_frame_image']=img
+        out['first_frame_image']=upload_image(img)
     return out
+
+def _has_nu(uid):
+    with db() as c:
+        return nu(c,uid)
 
 def key():
     return {'Authorization':'Bearer '+KEY,'Content-Type':'application/json'}
@@ -223,8 +258,7 @@ def call_r8(path,**kw):
     return r.json()
 
 def submit(kind,inp):
-    model=MODELS[kind]
-    p=call_r8('/models/'+model+'/predictions',post=True,json={'input':inp})
+    p=call_r8('/models/'+MODELS[kind]+'/predictions',post=True,json={'input':inp})
     return p['id']
 
 def fetch(pid):
@@ -276,8 +310,10 @@ def start():
     kind=d.get('kind')
     if kind not in MODELS:
         return jsonify(error='Неизвестный режим.'),400
+    if kind=='undress' and not _has_nu(g.uid):
+        return jsonify(error='Недоступно.'),403
     nonce=re.sub(r'[^a-f0-9]','',str(d.get('nonce','')))[:32] or secrets.token_hex(8)
-    inp=inputs(d)
+    inp=inputs(d,g.uid)
     jid=reserve(g.uid,kind,nonce)
     with db() as c:
         row=c.execute('SELECT pid,url,error FROM jobs WHERE id=?',(jid,)).fetchone()
@@ -292,7 +328,9 @@ def sync_gen():
     kind=d.get('kind')
     if kind not in MODELS:
         return jsonify(error='Неизвестный режим.'),400
-    inp=inputs(d)
+    if kind=='undress' and not _has_nu(g.uid):
+        return jsonify(error='Недоступно.'),403
+    inp=inputs(d,g.uid)
     jid=reserve(g.uid,kind,'sync'+secrets.token_hex(6))
     try:
         pid=submit(kind,inp)
@@ -319,6 +357,8 @@ def sync_gen():
 @app.get('/diag')
 def diag():
     out={'web':'ok','build':'GenBot-R2','public_url':URL,'admins':sorted(ADMINS),'bot_token_len':len(TOKEN)}
+    with db() as c:
+        out['subs']=[dict(r) for r in subs(c)]
     if not KEY:
         out['replicate']='REPLICATE_TOKEN missing'
         return jsonify(out)
@@ -363,6 +403,13 @@ def poll():
             print('poll err',e,flush=True)
             time.sleep(3)
 
+def _modes_line(uid):
+    with db() as c:
+        is_nu=nu(c,uid)
+    if is_nu:
+        return 'Режимы: фото, видео, оживить, раздеть — всё в студии.'
+    return 'Режимы: фото и видео — всё в студии.'
+
 def handle(u):
     cb=u.get('callback_query')
     m=u.get('message')
@@ -376,7 +423,11 @@ def handle(u):
             reply(uid,'Баланс: '+str(add)+' генераций.')
         elif data=='last':
             with db() as c:
-                r=c.execute('SELECT url,error FROM jobs WHERE uid=? ORDER BY created DESC LIMIT 1',(uid,)).fetchone()
+                is_nu=nu(c,uid)
+                if is_nu:
+                    r=c.execute('SELECT url,error FROM jobs WHERE uid=? ORDER BY created DESC LIMIT 1',(uid,)).fetchone()
+                else:
+                    r=c.execute("SELECT url,error FROM jobs WHERE uid=? AND kind!='undress' ORDER BY created DESC LIMIT 1",(uid,)).fetchone()
             if not r:
                 reply(uid,'Пока нет заданий.')
             elif r['url']:
@@ -393,13 +444,44 @@ def handle(u):
     if t.startswith('/start'):
         with db() as c:
             b=balance(c,uid)
+            is_nu=nu(c,uid)
         tag=' [ADMIN]' if uid in ADMINS else ''
         reply(uid,'GenBot'+tag+'\nБаланс: '+('∞' if uid in ADMINS else str(b))+
-              '\n\nРежимы: фото, видео, оживить, раздеть — всё в студии.',webapp_kb(uid))
+              '\n\n'+_modes_line(uid),webapp_kb(uid))
     elif t.startswith('/balance'):
         with db() as c:
             b=balance(c,uid)
         reply(uid,'Баланс: '+('∞' if uid in ADMINS else str(b)),webapp_kb(uid))
+    elif t.startswith('/nu'):
+        if uid not in ADMINS:
+            return  # не-админам о команде не сообщаем
+        p=t.split()
+        if len(p)>=3 and p[1]=='add':
+            try:
+                target=int(p[2])
+            except Exception:
+                reply(uid,'Формат: /nu add <uid>')
+                return
+            with db() as c:
+                c.execute('INSERT OR IGNORE INTO users VALUES(?,?)',(target,FREE))
+                c.execute("INSERT OR REPLACE INTO subs VALUES(?,?,?)",(target,'NU',time.time()))
+            reply(uid,'NU выдан: '+str(target))
+        elif len(p)>=3 and p[1]=='del':
+            try:
+                target=int(p[3]) if p[1]=='del' and len(p)>=4 else int(p[2])
+            except Exception:
+                reply(uid,'Формат: /nu del <uid>')
+                return
+            with db() as c:
+                c.execute('DELETE FROM subs WHERE uid=?',(target,))
+            reply(uid,'NU снят: '+str(target))
+        elif len(p)>=2 and p[1]=='list':
+            with db() as c:
+                rows=subs(c)
+            reply(uid,'NU: '+', '.join(str(r['uid']) for r in rows) if rows else 'NU: пусто')
+        else:
+            reply(uid,'Команды: /nu add <uid>, /nu del <uid>, /nu list')
+        return
     elif t.startswith('/admin'):
         if uid not in ADMINS:
             reply(uid,'Нет доступа.')
@@ -419,9 +501,12 @@ def handle(u):
         elif len(p)>=2 and p[1]=='stats':
             with db() as c:
                 cnt=c.execute('SELECT count(*),coalesce(sum(gens),0) FROM users').fetchone()
-            reply(uid,'Пользователей: '+str(cnt[0])+', генераций на балансах: '+str(cnt[1]))
+                nu_cnt=c.execute("SELECT count(*) FROM subs WHERE plan='NU'").fetchone()[0]
+            reply(uid,'Пользователей: '+str(cnt[0])+', генераций на балансах: '+str(cnt[1])+
+                  ', NU: '+str(nu_cnt))
         else:
-            reply(uid,'Команды: /admin add <uid>:<n>, /admin stats')
+            reply(uid,'Команды: /admin add <uid>:<n>, /admin stats, /nu add|del|list')
+        return
     else:
         reply(uid,'Откройте студию кнопкой ниже.',webapp_kb(uid))
 
@@ -448,6 +533,7 @@ video,img.out{width:100%;border-radius:14px;margin-top:12px;background:#000}
 nav{position:fixed;left:0;right:0;bottom:0;background:#0d0f14;border-top:1px solid var(--line);padding:8px 10px;display:flex;gap:6px}
 nav button{flex:1;background:#171b25;border:1px solid var(--line);color:var(--txt);border-radius:12px;padding:10px 6px;font-size:12px;font-weight:600}
 nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+nav button.hide{display:none}
 </style></head><body>
 <h1>GenBot · <span class="bal" id="bal">…</span></h1>
 <div class="card">
@@ -468,7 +554,7 @@ nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
     </select></div>
   </div>
   <div class="row">
-    <div id="stepWrap"><label>Шаг раздевания</label><select id="step">
+    <div id="stepWrap" style="display:none"><label>Шаг</label><select id="step">
       <option value="slow">Медленно</option>
       <option value="top">Верх</option>
       <option value="full">Полностью</option>
@@ -483,13 +569,14 @@ nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
 <nav>
   <button data-kind="photo" class="on">Фото</button>
   <button data-kind="video">Видео</button>
-  <button data-kind="undress">Раздеть</button>
+  <button data-kind="undress" id="nuTab" class="hide">Раздеть</button>
   <button id="last">Последнее</button>
 </nav>
 <script>
 var tg = window.Telegram && window.Telegram.WebApp;
 var kind = 'photo';
 var busy = false;
+var isNU = false;
 function uidFromTelegram(){
   try {
     if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
@@ -516,6 +603,7 @@ function api(path, opts){
 }
 var goBtn = document.getElementById('go'), st = document.getElementById('status'), out = document.getElementById('out');
 function setKind(k){
+  if (k === 'undress' && !isNU) k = 'photo';
   kind = k;
   document.querySelectorAll('nav button[data-kind]').forEach(function(b){
     b.classList.toggle('on', b.getAttribute('data-kind')===kind);
@@ -529,6 +617,10 @@ document.querySelectorAll('nav button[data-kind]').forEach(function(b){
 function load(){
   return api('/api/balance').then(function(j){
     document.getElementById('bal').textContent = j.admin ? '∞' : j.gens + ' генераций';
+    isNU = !!j.nu;
+    var t = document.getElementById('nuTab');
+    if (isNU) t.classList.remove('hide'); else t.classList.add('hide');
+    if (!isNU && kind === 'undress') setKind('photo');
   }).catch(function(e){ st.innerHTML = '<span class="err">' + e.message + '</span>'; });
 }
 function toDataURL(f){
